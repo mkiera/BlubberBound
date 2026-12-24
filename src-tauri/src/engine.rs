@@ -36,6 +36,17 @@ pub fn supported_file(path: &Path) -> bool {
             .iter()
             .any(|list| list.contains(&ext(path).as_str()))
 }
+pub fn media_extensions() -> Vec<&'static str> {
+    [VIDEOS, AUDIO, IMAGES].concat()
+}
+#[cfg(windows)]
+pub fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    // The canonical folder is in the \\?\ form, so names beyond 260 characters work.
+    let folder = path.parent().unwrap_or(path).canonicalize()?;
+    let path = folder.join(path.file_name().unwrap_or_default());
+    Ok(path.as_os_str().encode_wide().chain(Some(0)).collect())
+}
 fn command(tool: &Path) -> Command {
     let mut cmd = Command::new(tool);
     cmd.stdin(Stdio::null());
@@ -184,7 +195,8 @@ pub fn probe(path: &Path) -> Result<Value, String> {
 }
 fn probe_cancel(path: &Path, cancel: &AtomicBool) -> Result<Value, String> {
     check(cancel)?;
-    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    fs::metadata(&path).map_err(|e| e.to_string())?;
     if !supported_file(&path) {
         return Err("This file type is not supported.".into());
     }
@@ -248,13 +260,24 @@ fn probe_cancel(path: &Path, cancel: &AtomicBool) -> Result<Value, String> {
         );
     }
     let mut info = json!({"path":path,"name":path.file_name().unwrap_or_default().to_string_lossy(),"size":fs::metadata(&path).map_err(|e|e.to_string())?.len(),"duration":duration,"width":0,"height":0,"kind":if image {"image"}else if video.is_some(){"video"}else{"audio"},"has_audio":audio.is_some(),"audio_index":audio.map(|v|v["index"].clone()),"audio_codec":audio.map(|v|v["codec_name"].clone())});
+    info["subtitles"] = streams
+        .iter()
+        .filter(|v| s(v, "codec_type") == "subtitle")
+        .map(|v| json!({"index":v["index"],"codec":v["codec_name"]}))
+        .collect();
     if let Some(v) = audio {
         info["audio_channels"] = json!(n(&v["channels"]));
         info["audio_sample_rate"] = json!(n(&v["sample_rate"]));
         info["audio_bitrate"] = json!(n(&v["bit_rate"]));
     }
     if let Some(v) = video {
-        let mut width = (n(&v["width"]) * ratio(&v["sample_aspect_ratio"], 1.0)) as u32;
+        let aspect = ratio(&v["sample_aspect_ratio"], 1.0);
+        let mut width = if image || aspect == 1.0 {
+            (n(&v["width"]) * aspect) as u32
+        } else {
+            // Square-pixel widths such as 853.33 become even, so 4:2:0 output keeps its size.
+            (n(&v["width"]) * aspect / 2.0).round() as u32 * 2
+        };
         let mut height = n(&v["height"]) as u32;
         let mut rotation = n(&v["tags"]["rotate"]);
         if let Some(sides) = v["side_data_list"].as_array() {
@@ -295,6 +318,7 @@ fn probe_cancel(path: &Path, cancel: &AtomicBool) -> Result<Value, String> {
         info["video_index"] = v["index"].clone();
         info["codec"] = v["codec_name"].clone();
         info["pixel_format"] = v["pix_fmt"].clone();
+        info["chroma_location"] = v["chroma_location"].clone();
     }
     Ok(info)
 }
@@ -636,6 +660,21 @@ fn audio_args(
     } else {
         rate
     };
+    let rate = match codec {
+        "libopus" => rate.min(256000.0 * channels),
+        "libvorbis" => {
+            let (low, high) = match sr as u32 {
+                0..=22050 => (16000.0, 80000.0),
+                22051..=32000 => (32000.0_f64.max(24000.0 * channels), 160000.0),
+                _ => (32000.0_f64.max(24000.0 * channels), 240000.0),
+            };
+            rate.clamp(
+                if sr <= 22050.0 { low * channels } else { low },
+                high * channels,
+            )
+        }
+        _ => rate,
+    };
     if s(o, "compression_mode") == "auto" && codec == "flac" {
         add(
             args,
@@ -668,6 +707,25 @@ fn audio_args(
         ],
     );
     Ok(())
+}
+fn auto_pixel_format(info: &Value, codec: &str, odd: bool) -> String {
+    let format = s(info, "pixel_format");
+    if codec == "libx264" && odd {
+        // x264 takes odd dimensions only without chroma subsampling.
+        let deep = format.ends_with("le") || format.ends_with("be");
+        return if deep { "yuv444p10le" } else { "yuv444p" }.into();
+    }
+    if codec == "libvpx-vp9" {
+        // The VP9 encoder refuses most formats with an alpha channel.
+        return match format {
+            "rgba" | "bgra" | "argb" | "abgr" => "gbrp".into(),
+            "ya8" => "gray".into(),
+            _ if format.starts_with("rgba64") || format.starts_with("bgra64") => "gbrp12le".into(),
+            _ if format.starts_with("ya16") => "gray10le".into(),
+            _ => format.replace("yuva", "yuv").replace("gbrap", "gbrp"),
+        };
+    }
+    format.into()
 }
 fn preset_args(args: &mut Vec<String>, codec: &str, o: &Value) {
     let index = settings::PRESETS
@@ -720,6 +778,27 @@ fn preset_args(args: &mut Vec<String>, codec: &str, o: &Value) {
             ],
         ),
         _ => {}
+    }
+}
+fn subtitle_args(args: &mut Vec<String>, info: &Value) {
+    let mut kept = 0;
+    for stream in info["subtitles"].as_array().into_iter().flatten() {
+        let codec = match s(stream, "codec") {
+            "subrip" | "ass" | "ssa" | "webvtt" | "hdmv_pgs_subtitle" | "dvd_subtitle"
+            | "dvb_subtitle" => "copy",
+            "mov_text" | "text" => "srt",
+            _ => continue,
+        };
+        add(
+            args,
+            &[
+                "-map",
+                &format!("0:{}", stream["index"]),
+                &format!("-c:s:{kept}"),
+                codec,
+            ],
+        );
+        kept += 1;
     }
 }
 fn can_copy(source: &Path, target: f64, o: &Value, info: &Value) -> bool {
@@ -805,8 +884,10 @@ fn encode_media(
     if video && codec == "libx264" && s(&o, "encoder") == "auto" {
         codec = encoder(&ffmpeg, cancel, progress)?;
     }
+    let auto_format = auto_pixel_format(info, &codec, original_odd);
     let p = plan(info, target, &o)?;
     let mut factor = 1.0;
+    let mut previous = Vec::new();
     let best_output = output.with_extension("best");
     let mut best_size = f64::INFINITY;
     for attempt in 0..6 {
@@ -828,10 +909,14 @@ fn encode_media(
                 if b(&o, "strip_metadata") { "-1" } else { "0" },
                 "-map_chapters",
                 "-1",
-                "-sn",
                 "-dn",
             ],
         );
+        let keep_streams =
+            video && s(&o, "compression_mode") == "auto" && s(&o, "video_format") == "mkv";
+        if !keep_streams || sample.is_some() {
+            add(&mut args, &["-sn"]);
+        }
         if b(&o, "strip_metadata") {
             add(&mut args, &["-map_metadata:s", "-1"]);
         }
@@ -860,7 +945,9 @@ fn encode_media(
                     "-vf",
                     &filter,
                     "-pix_fmt",
-                    if preserve || s(&o, "compression_mode") == "auto" {
+                    if s(&o, "compression_mode") == "auto" {
+                        &auto_format
+                    } else if preserve {
                         s(info, "pixel_format")
                     } else if original_odd {
                         "yuv444p"
@@ -893,14 +980,16 @@ fn encode_media(
                 );
             }
             preset_args(&mut args, &codec, &o);
-            if s(&o, "compression_mode") == "auto" && s(&o, "video_format") == "mkv" {
+            if keep_streams {
                 add(
                     &mut args,
                     &[
-                        "-map", "0:a?", "-c:a", "copy", "-map", "0:s?", "-c:s", "copy", "-map",
-                        "0:t?", "-c:t", "copy",
+                        "-map", "0:a?", "-c:a", "copy", "-map", "0:t?", "-c:t", "copy",
                     ],
                 );
+                if sample.is_none() {
+                    subtitle_args(&mut args, info);
+                }
             } else if b(&p, "has_audio") {
                 let ac = if s(&o, "video_format") == "webm" {
                     "libopus"
@@ -950,6 +1039,11 @@ fn encode_media(
                 &output.to_string_lossy(),
             ],
         );
+        // Once the bitrates reach their floor, another pass gives the same file.
+        if args == previous {
+            break;
+        }
+        previous.clone_from(&args);
         if let Err(error) = run(
             &ffmpeg,
             &args,
@@ -1057,9 +1151,85 @@ fn image_metadata(path: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
             offset += 12 + len;
         }
     } else if data.starts_with(b"II\x2a\0") || data.starts_with(b"MM\0\x2a") {
-        exif = data;
+        (exif, icc) = tiff_metadata(&data);
     }
     Ok((exif, icc))
+}
+// A TIFF file is itself an EXIF structure, so only its description tags are kept, not its pixels.
+fn tiff_metadata(data: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let little = data.starts_with(b"II");
+    let number = |bytes: &[u8]| {
+        let add = |total: usize, byte: &u8| total << 8 | *byte as usize;
+        if little {
+            bytes.iter().rev().fold(0, add)
+        } else {
+            bytes.iter().fold(0, add)
+        }
+    };
+    let word = |value: usize, size: usize| {
+        let mut bytes = (value as u32).to_be_bytes()[4 - size..].to_vec();
+        if little {
+            bytes.reverse();
+        }
+        bytes
+    };
+    let mut icc = Vec::new();
+    let mut entries = Vec::new();
+    let start = data.get(4..8).map_or(0, &number);
+    let count = data.get(start..start + 2).map_or(0, &number);
+    for index in 0..count {
+        let at = start + 2 + index * 12;
+        let Some(entry) = data.get(at..at + 12) else {
+            break;
+        };
+        let (tag, kind, length) = (
+            number(&entry[..2]),
+            number(&entry[2..4]),
+            number(&entry[4..8]),
+        );
+        let size = if kind == 3 { length * 2 } else { length };
+        let value = if size <= 4 {
+            Some(&entry[8..8 + size])
+        } else {
+            let offset = number(&entry[8..]);
+            data.get(offset..offset + size)
+        };
+        let Some(value) = value else { continue };
+        match (tag, kind) {
+            // The output is RGB, so a CMYK or gray profile would give it wrong colors.
+            (34675, 7) if value.get(16..20) == Some(b"RGB ") => icc = value.to_vec(),
+            (274, 3) | (270 | 271 | 272 | 305 | 306 | 315 | 33432, 2) if size <= 4096 => {
+                entries.push((tag, kind, length, value))
+            }
+            _ => {}
+        }
+    }
+    if entries.is_empty() {
+        return (Vec::new(), icc);
+    }
+    let mut exif = data[..4].to_vec();
+    exif.extend(word(8, 4));
+    exif.extend(word(entries.len(), 2));
+    let mut extra = Vec::new();
+    let extra_start = 8 + 2 + entries.len() * 12 + 4;
+    for (tag, kind, length, value) in entries {
+        exif.extend(word(tag, 2));
+        exif.extend(word(kind, 2));
+        exif.extend(word(length, 4));
+        if value.len() <= 4 {
+            exif.extend(value);
+            exif.resize(exif.len() + 4 - value.len(), 0);
+        } else {
+            exif.extend(word(extra_start + extra.len(), 4));
+            extra.extend(value);
+            if extra.len() % 2 == 1 {
+                extra.push(0);
+            }
+        }
+    }
+    exif.extend([0; 4]);
+    exif.extend(extra);
+    (exif, icc)
 }
 fn exif_orientation(exif: &mut [u8], normalize: bool) -> u16 {
     if exif.len() >= 8 && (exif.starts_with(b"II") || exif.starts_with(b"MM")) {
@@ -1205,6 +1375,18 @@ fn write_image_metadata(
     }
     fs::write(output, result).map_err(|e| e.to_string())
 }
+fn orientation_filter(orientation: u16) -> &'static str {
+    match orientation {
+        2 => "hflip,",
+        3 => "hflip,vflip,",
+        4 => "vflip,",
+        5 => "transpose=clock,hflip,",
+        6 => "transpose=clock,",
+        7 => "transpose=clock,vflip,",
+        8 => "transpose=cclock,",
+        _ => "",
+    }
+}
 fn encode_image(
     source: &Path,
     output: &Path,
@@ -1221,16 +1403,7 @@ fn encode_image(
         image_metadata(source)?
     };
     exif_orientation(&mut exif, true);
-    let orientation = match n(&info["orientation"]) as u16 {
-        2 => "hflip,",
-        3 => "hflip,vflip,",
-        4 => "vflip,",
-        5 => "transpose=clock,hflip,",
-        6 => "transpose=clock,",
-        7 => "transpose=clock,vflip,",
-        8 => "transpose=cclock,",
-        _ => "",
-    };
+    let orientation = orientation_filter(n(&info["orientation"]) as u16);
     let (mut width, mut height) = dimensions(info, o, 0.0, false);
     let jpeg = s(o, "image_format") == "jpeg";
     let lossless = b(o, "image_lossless") && !jpeg;
@@ -1330,46 +1503,12 @@ fn encode_image(
     fs::copy(&best_output, output).map_err(|e| e.to_string())?;
     Ok(if jpeg { "mjpeg" } else { "libwebp" }.into())
 }
-fn decoded_hash(
-    path: &Path,
-    kind: &str,
-    orientation: u16,
-    cancel: &AtomicBool,
-) -> Result<String, String> {
+fn decoded_audio_hash(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let ffmpeg = tool("ffmpeg").ok_or("FFmpeg was not found.")?;
-    let mut args = vec![
-        "-hide_banner".into(),
-        "-v".into(),
-        "error".into(),
-        "-noautorotate".into(),
-        "-i".into(),
-        path.to_string_lossy().into_owned(),
-    ];
-    if kind == "audio" {
-        add(&mut args, &["-map", "0:a:0", "-c:a", "pcm_s32le"]);
-    } else {
-        let transform = match orientation {
-            2 => "hflip,",
-            3 => "hflip,vflip,",
-            4 => "vflip,",
-            5 => "transpose=clock,hflip,",
-            6 => "transpose=clock,",
-            7 => "transpose=clock,vflip,",
-            8 => "transpose=cclock,",
-            _ => "",
-        };
-        add(
-            &mut args,
-            &[
-                "-map",
-                "0:v:0",
-                "-vf",
-                &format!("{transform}format=rgba"),
-                "-frames:v",
-                "1",
-            ],
-        );
-    }
+    let mut args = vec![];
+    add(&mut args, &["-hide_banner", "-v", "error", "-i"]);
+    args.push(path.to_string_lossy().into_owned());
+    add(&mut args, &["-map", "0:a:0", "-c:a", "pcm_s32le"]);
     add(&mut args, &["-f", "hash", "-hash", "SHA256", "-"]);
     let output = capture(&ffmpeg, &args, cancel, Duration::from_secs(7200))?;
     let digest = String::from_utf8_lossy(&output).trim().to_string();
@@ -1377,6 +1516,77 @@ fn decoded_hash(
         return Err("Decoded content could not be compared.".into());
     }
     Ok(digest)
+}
+fn pixels_match(a: &[u8], b: &[u8]) -> bool {
+    // Lossless WebP drops the color of fully transparent pixels, which never shows.
+    a == b
+        || a.len() == b.len()
+            && a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .all(|(a, b)| a == b || a[3] == 0 && b[3] == 0)
+}
+fn same_pixels(
+    source: &Path,
+    output: &Path,
+    orientation: u16,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    let ffmpeg = tool("ffmpeg").ok_or("FFmpeg was not found.")?;
+    let decode = |path: &Path, orientation: u16| {
+        command(&ffmpeg)
+            .args(["-hide_banner", "-v", "error", "-noautorotate", "-i"])
+            .arg(path)
+            .args(["-map", "0:v:0", "-vf"])
+            .arg(format!("{}format=rgba", orientation_filter(orientation)))
+            .args(["-frames:v", "1", "-f", "rawvideo", "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())
+    };
+    let mut first = decode(source, orientation)?;
+    let mut second = match decode(output, 1) {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = first.kill();
+            let _ = first.wait();
+            return Err(error);
+        }
+    };
+    let compared = (|| {
+        let mut streams = [first.stdout.take().unwrap(), second.stdout.take().unwrap()];
+        let mut blocks = [Vec::new(), Vec::new()];
+        let mut total = 0;
+        loop {
+            check(cancel)?;
+            for (stream, block) in streams.iter_mut().zip(&mut blocks) {
+                block.clear();
+                stream
+                    .take(1024 * 1024)
+                    .read_to_end(block)
+                    .map_err(|e| e.to_string())?;
+            }
+            if !pixels_match(&blocks[0], &blocks[1]) {
+                return Ok(false);
+            }
+            if blocks[0].is_empty() {
+                return Ok(total > 0);
+            }
+            total += blocks[0].len();
+        }
+    })();
+    let finished = matches!(compared, Ok(true));
+    let mut decoded = true;
+    for child in [&mut first, &mut second] {
+        if !finished {
+            let _ = child.kill();
+        }
+        decoded &= child.wait().is_ok_and(|status| status.success());
+    }
+    if finished && !decoded {
+        return Err("Decoded content could not be compared.".into());
+    }
+    compared
 }
 fn parse_frame_count(data: &str) -> Result<u64, String> {
     let mut counts = data
@@ -1449,7 +1659,13 @@ fn visual_score(
     let stats = output.with_extension("ssim-stats");
     let (w, h) = (n(&info["width"]) as u32, n(&info["height"]) as u32);
     let fps = n(&info["fps"]).max(1.0);
-    let filter = format!("[0:v]settb=AVTB,setpts=N/({fps}*TB),scale={w}:{h},setsar=1,format=yuv444p16le[ref];[1:v]settb=AVTB,setpts=N/({fps}*TB),format=yuv444p16le[encoded];[encoded][ref]ssim=eof_action=pass:repeatlast=0:stats_file={}[comparison]", filter_value(&stats.to_string_lossy()));
+    // The encoder labels unspecified chroma as left, and the two would otherwise be upsampled half a pixel apart.
+    let chroma = if matches!(s(info, "chroma_location"), "" | "unspecified") {
+        "setparams=chroma_location=left,"
+    } else {
+        ""
+    };
+    let filter = format!("[0:v]{chroma}settb=AVTB,setpts=N/({fps}*TB),scale={w}:{h},setsar=1,format=yuv444p16le[ref];[1:v]{chroma}settb=AVTB,setpts=N/({fps}*TB),format=yuv444p16le[encoded];[encoded][ref]ssim=eof_action=pass:repeatlast=0:stats_file={}[comparison]", filter_value(&stats.to_string_lossy()));
     let mut args = vec![];
     add(&mut args, &["-hide_banner", "-v", "error", "-nostdin"]);
     if let Some((start, duration)) = sample {
@@ -1502,13 +1718,18 @@ fn visual_score(
             })
         })
         .collect();
-    let expected = if sample.is_some() {
+    let mut expected = if sample.is_some() {
         None
     } else if let Some(frames) = source_frames {
         Some(frames)
     } else {
         Some(source_frame_count(info, source, cancel)?)
     };
+    // A container count includes frames that an edit list hides, as in clips trimmed without re-encoding.
+    if expected.is_some_and(|frames| frames != produced && frames as f64 == n(&info["frame_count"]))
+    {
+        expected = Some(counted_frames(source, cancel)?);
+    }
     if produced == 0
         || scores.len() as u64 != produced
         || expected.is_some_and(|frames| frames != produced)
@@ -1518,6 +1739,11 @@ fn visual_score(
     let mean = scores.iter().sum::<f64>() / scores.len() as f64;
     let worst = scores.iter().copied().fold(1.0, f64::min);
     Ok((mean, worst))
+}
+fn duration_matches(encoded: &Value, info: &Value) -> bool {
+    // Trimmed sources can overstate their duration by the few frames that the encoder reordered.
+    let reordered = (5.0 / n(&info["fps"]).max(1.0)).min(0.25);
+    (n(&encoded["duration"]) - n(&info["duration"])).abs() <= reordered.max(0.1)
 }
 fn auto_sample_windows(duration: f64, pixels_per_second: f64) -> Vec<(f64, f64)> {
     // Sampling lost to full search at 59 million pixels and won at 221 million on the benchmark fixture.
@@ -1669,7 +1895,7 @@ fn sampled_auto_candidate(
         let encoded = probe_cancel(output, cancel)?;
         if encoded["width"] != info["width"]
             || encoded["height"] != info["height"]
-            || (n(&encoded["duration"]) - n(&info["duration"])).abs() > 0.1
+            || !duration_matches(&encoded, info)
         {
             continue;
         }
@@ -1765,7 +1991,7 @@ fn auto_candidate(
             let encoded = probe_cancel(output, cancel)?;
             if encoded["width"] != info["width"]
                 || encoded["height"] != info["height"]
-                || (n(&encoded["duration"]) - n(&info["duration"])).abs() > 0.1
+                || !duration_matches(&encoded, info)
             {
                 return Ok(None);
             }
@@ -1841,14 +2067,12 @@ fn auto_candidate(
     if !lossless {
         return Ok(Some(codec));
     }
-    let original = decoded_hash(
-        source,
-        s(info, "kind"),
-        n(&info["orientation"]) as u16,
-        cancel,
-    )?;
-    let encoded = decoded_hash(output, s(info, "kind"), 1, cancel)?;
-    Ok((original == encoded).then_some(codec))
+    let same = if s(info, "kind") == "image" {
+        same_pixels(source, output, n(&info["orientation"]) as u16, cancel)?
+    } else {
+        decoded_audio_hash(source, cancel)? == decoded_audio_hash(output, cancel)?
+    };
+    Ok(same.then_some(codec))
 }
 pub fn compress(
     source: &Path,
@@ -1907,7 +2131,7 @@ fn export(
     }
     let o = settings::effective(&raw)?;
     let target = (n(&o["target_mb"]) * 1_000_000.0).floor();
-    let source = source.canonicalize().map_err(|e| e.to_string())?;
+    let source = std::path::absolute(source).map_err(|e| e.to_string())?;
     if fs::symlink_metadata(destination).is_ok() {
         return Err("The destination already exists. Choose another filename.".into());
     }
@@ -1968,13 +2192,8 @@ fn export(
     check(cancel)?;
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        let source: Vec<u16> = output.as_os_str().encode_wide().chain(Some(0)).collect();
-        let target: Vec<u16> = destination
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
+        let source = wide_path(&output).map_err(|e| e.to_string())?;
+        let target = wide_path(destination).map_err(|e| e.to_string())?;
         if unsafe {
             windows_sys::Win32::Storage::FileSystem::MoveFileExW(
                 source.as_ptr(),
@@ -2222,22 +2441,19 @@ mod tests {
         .unwrap();
         assert!(n(&result["size"]) <= fs::metadata(&source).unwrap().len() as f64);
         if result["preserved_original"] != true {
-            assert_eq!(
-                decoded_hash(&source, "image", 1, &AtomicBool::new(false)).unwrap(),
-                decoded_hash(
-                    Path::new(result["path"].as_str().unwrap()),
-                    "image",
-                    1,
-                    &AtomicBool::new(false)
-                )
-                .unwrap()
-            );
+            assert!(same_pixels(
+                &source,
+                Path::new(result["path"].as_str().unwrap()),
+                1,
+                &AtomicBool::new(false)
+            )
+            .unwrap());
             assert_eq!(result["width"], 128);
             assert_eq!(result["height"], 96);
         } else {
             assert_eq!(
                 Path::new(result["path"].as_str().unwrap()),
-                source.canonicalize().unwrap()
+                std::path::absolute(&source).unwrap()
             );
         }
     }
@@ -2261,11 +2477,9 @@ mod tests {
         assert!(n(&result["size"]) <= fs::metadata(&source).unwrap().len() as f64);
         if result["preserved_original"] != true {
             assert_eq!(
-                decoded_hash(&source, "audio", 1, &AtomicBool::new(false)).unwrap(),
-                decoded_hash(
+                decoded_audio_hash(&source, &AtomicBool::new(false)).unwrap(),
+                decoded_audio_hash(
                     Path::new(result["path"].as_str().unwrap()),
-                    "audio",
-                    1,
                     &AtomicBool::new(false)
                 )
                 .unwrap()
@@ -2333,7 +2547,7 @@ mod tests {
         assert_eq!(result["preserved_original"], true);
         assert_eq!(
             Path::new(result["path"].as_str().unwrap()),
-            source.canonicalize().unwrap()
+            std::path::absolute(&source).unwrap()
         );
         assert!(!destination.exists());
     }
@@ -2374,11 +2588,9 @@ mod tests {
             let encoded = probe(Path::new(result["path"].as_str().unwrap())).unwrap();
             assert_eq!(encoded["audio_codec"], original["audio_codec"]);
             assert_eq!(
-                decoded_hash(&source, "audio", 1, &AtomicBool::new(false)).unwrap(),
-                decoded_hash(
+                decoded_audio_hash(&source, &AtomicBool::new(false)).unwrap(),
+                decoded_audio_hash(
                     Path::new(result["path"].as_str().unwrap()),
-                    "audio",
-                    1,
                     &AtomicBool::new(false)
                 )
                 .unwrap()
@@ -2421,6 +2633,141 @@ mod tests {
         )
         .unwrap();
         assert_eq!(probe(&output).unwrap()["audio_codec"], "aac");
+    }
+    #[test]
+    fn auto_accepts_trimmed_and_unlabelled_chroma_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let long = fixture(
+            temp.path(),
+            "long.mp4",
+            "testsrc2=size=160x120:rate=25",
+            &["-t", "6", "-c:v", "libx264", "-crf", "5", "-g", "50"],
+        );
+        let trimmed = temp.path().join("trimmed.mp4");
+        let args = [
+            "-v",
+            "error",
+            "-ss",
+            "2.7",
+            "-i",
+            long.to_str().unwrap(),
+            "-t",
+            "2",
+            "-c",
+            "copy",
+            trimmed.to_str().unwrap(),
+        ]
+        .map(String::from);
+        run(
+            &tool("ffmpeg").unwrap(),
+            &args,
+            &AtomicBool::new(false),
+            &|_, _| {},
+            ProgressTotal::Seconds(0.0),
+            "Test",
+            None,
+        )
+        .unwrap();
+        let hidden = probe(&trimmed).unwrap();
+        assert!(
+            n(&hidden["frame_count"])
+                > counted_frames(&trimmed, &AtomicBool::new(false)).unwrap() as f64
+        );
+        let unlabelled = fixture(
+            temp.path(),
+            "clip.wmv",
+            "testsrc2=size=160x120:rate=25",
+            &["-t", "2", "-c:v", "wmv2", "-b:v", "3M"],
+        );
+        for source in [trimmed, unlabelled] {
+            let result = compress(
+                &source,
+                &source.with_extension("auto.mp4"),
+                &json!({"compression_mode":"auto","video_format":"mp4"}),
+                &AtomicBool::new(false),
+                |_, _| {},
+            )
+            .unwrap();
+            assert_ne!(result["preserved_original"], true, "{result}");
+        }
+    }
+    #[test]
+    fn audio_bitrates_stay_within_encoder_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut index = 0;
+        for (codec, extension) in [("libopus", "opus"), ("libvorbis", "ogg")] {
+            for rate in [8, 32, 128, 320] {
+                for channels in [1, 2] {
+                    for sample_rate in [0, 22050, 32000, 44100] {
+                        if codec == "libopus" && sample_rate != 0 {
+                            continue;
+                        }
+                        let options = settings::effective(&json!({"advanced_enabled":true,"rate_control":"bitrate","audio_channels":channels,"audio_sample_rate":sample_rate})).unwrap();
+                        let mut args = vec!["-t".into(), "0.2".into(), "-c:a".into(), codec.into()];
+                        audio_args(&mut args, &options, &json!({}), codec, rate as f64 * 1000.0)
+                            .unwrap();
+                        let args: Vec<_> = args.iter().map(String::as_str).collect();
+                        index += 1;
+                        fixture(temp.path(), &format!("{index}.{extension}"), "sine", &args);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn transparent_pixels_match_whatever_color_they_hide() {
+        assert!(pixels_match(
+            &[1, 2, 3, 0, 4, 5, 6, 9],
+            &[0, 0, 0, 0, 4, 5, 6, 9]
+        ));
+        assert!(!pixels_match(&[1, 2, 3, 1], &[0, 2, 3, 1]));
+        assert!(!pixels_match(&[1, 2, 3, 0], &[1, 2, 3, 1]));
+        assert!(!pixels_match(&[1, 2, 3, 4], &[]));
+    }
+    #[test]
+    fn tiff_metadata_keeps_tags_and_profile_without_pixels() {
+        for little in [true, false] {
+            let word = |value: u32, size: usize| {
+                let bytes = value.to_be_bytes()[4 - size..].to_vec();
+                if little {
+                    bytes.into_iter().rev().collect()
+                } else {
+                    bytes
+                }
+            };
+            let mut data = if little { b"II\x2a\0" } else { b"MM\0\x2a" }.to_vec();
+            data.extend(word(8, 4));
+            data.extend(word(5, 2));
+            for (tag, kind, count, value) in [
+                (271, 2, 10, 74),
+                (273, 4, 1, 100),
+                (274, 3, 1, 0),
+                (315, 2, 3, 0),
+                (34675, 7, 20, 84),
+            ] {
+                data.extend(word(tag, 2));
+                data.extend(word(kind, 2));
+                data.extend(word(count, 4));
+                match tag {
+                    274 => data.extend([word(6, 2), vec![0, 0]].concat()),
+                    315 => data.extend(b"Me\0\0"),
+                    _ => data.extend(word(value, 4)),
+                }
+            }
+            data.extend([0; 4]);
+            assert_eq!(data.len(), 74);
+            data.extend(b"Camera Co\0color-profile---RGB ");
+            data.extend([7; 70000]);
+            let (mut exif, icc) = tiff_metadata(&data);
+            assert_eq!(icc, b"color-profile---RGB ");
+            assert!(exif.len() < 100);
+            assert!(exif.windows(10).any(|part| part == b"Camera Co\0"));
+            assert!(exif.windows(3).any(|part| part == b"Me\0"));
+            assert_eq!(exif_orientation(&mut exif, false), 6);
+            for length in 0..data.len().min(90) {
+                tiff_metadata(&data[..length]);
+            }
+        }
     }
     #[test]
     fn auto_samples_reserve_quality_margin_before_full_encoding() {
@@ -2698,7 +3045,7 @@ mod tests {
             ],
         );
         let mut info = probe(&source).unwrap();
-        info["frame_count"] = json!(n(&info["frame_count"]) + 1.0);
+        info["duration"] = json!(n(&info["duration"]) + 1.0);
         let previous = Mutex::new(String::new());
         let encodes = AtomicU64::new(0);
         let result = auto_candidate(

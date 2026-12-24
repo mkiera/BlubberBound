@@ -4,6 +4,15 @@ Release headings use the complete version without a leading `v`. Tagged sections
 
 ## Unreleased
 
+- Fix Auto quality always keeping the original for WMV and FLV videos, for clips trimmed without re-encoding, for TIFF images and for PNG images with transparent areas.
+- Fix Auto quality failing for mono audio saved as Opus, Ogg or WebM, for videos with odd or non-square-pixel dimensions such as widescreen DVD files, for videos with transparency saved as WebM, and for TIFF images saved as JPEG.
+- Keep subtitles when Auto quality saves an MKV file.
+- Stop Auto quality from using the channel and sample rate choices saved in Advanced settings.
+- Save widescreen DVD and other non-square-pixel videos in a format that common players can open.
+- Keep the description and color profile of a TIFF image, instead of copying the whole file into the output, when Remove metadata is off.
+- Use the nearest supported bitrate for Ogg and Opus audio instead of failing.
+- Stop repeating the same encode up to six times when a file cannot reach its size limit.
+
 ## 1.1.2-beta.1 - 2026-10-30
 
 - Remove downloaded update installers, unfinished downloads and old update logs when the app starts, and finish removing an unfinished download when the app closes during it.
