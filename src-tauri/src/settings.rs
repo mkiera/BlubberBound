@@ -128,6 +128,8 @@ pub fn effective(input: &Value) -> Result<Value, String> {
         output["output_height"] = json!(0);
         output["fps"] = json!(0);
         output["mute_audio"] = json!(false);
+        output["audio_channels"] = json!(0);
+        output["audio_sample_rate"] = json!(0);
         output["image_quality"] = json!(100);
         output["image_lossless"] = json!(output["image_format"] == "webp");
         output["strip_metadata"] = json!(false);

@@ -4,6 +4,25 @@ Release headings use the complete version without a leading `v`. Tagged sections
 
 ## Unreleased
 
+- Fix Auto quality always keeping the original for WMV and FLV videos, for clips trimmed without re-encoding, for TIFF images and for PNG images with transparent areas.
+- Fix Auto quality failing for mono audio saved as Opus, Ogg or WebM, for videos with odd or non-square-pixel dimensions such as widescreen DVD files, for videos with transparency saved as WebM, and for TIFF images saved as JPEG.
+- Keep subtitles when Auto quality saves an MKV file.
+- Stop Auto quality from using the channel and sample rate choices saved in Advanced settings.
+- Save widescreen DVD and other non-square-pixel videos in a format that common players can open.
+- Keep the description and color profile of a TIFF image, instead of copying the whole file into the output, when Remove metadata is off.
+- Use the nearest supported bitrate for Ogg and Opus audio instead of failing.
+- Stop repeating the same encode up to six times when a file cannot reach its size limit.
+- Close an error message when you dismiss it, or when the problem is solved, instead of showing it again at once.
+- Start compressing on the first click after typing a size limit.
+- Replace the previous output when you retry a skipped or failed replacement, instead of adding another copy.
+- Show file locations as normal Windows paths, and pass them to FlipperClipper and other programs in that form.
+- List every supported file type in the Add files window.
+- Show the type, size and quality preview for files that were still being read when the app closed, and for failed files that you retry.
+- Keep showing "Original kept" after the app restarts.
+- Stop leaving an extra queued file when Compress again cannot use the output folder.
+- Enable Clear finished only when it has something to clear.
+- Remove quality previews left in the app data folder after a crash.
+
 ## 1.1.2-beta.1 - 2026-10-30
 
 - Remove downloaded update installers, unfinished downloads and old update logs when the app starts, and finish removing an unfinished download when the app closes during it.
