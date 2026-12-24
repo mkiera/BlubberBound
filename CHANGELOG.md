@@ -12,6 +12,16 @@ Release headings use the complete version without a leading `v`. Tagged sections
 - Keep the description and color profile of a TIFF image, instead of copying the whole file into the output, when Remove metadata is off.
 - Use the nearest supported bitrate for Ogg and Opus audio instead of failing.
 - Stop repeating the same encode up to six times when a file cannot reach its size limit.
+- Close an error message when you dismiss it, or when the problem is solved, instead of showing it again at once.
+- Start compressing on the first click after typing a size limit.
+- Replace the previous output when you retry a skipped or failed replacement, instead of adding another copy.
+- Show file locations as normal Windows paths, and pass them to FlipperClipper and other programs in that form.
+- List every supported file type in the Add files window.
+- Show the type, size and quality preview for files that were still being read when the app closed, and for failed files that you retry.
+- Keep showing "Original kept" after the app restarts.
+- Stop leaving an extra queued file when Compress again cannot use the output folder.
+- Enable Clear finished only when it has something to clear.
+- Remove quality previews left in the app data folder after a crash.
 
 ## 1.1.2-beta.1 - 2026-10-30
 

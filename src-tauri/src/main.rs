@@ -121,14 +121,7 @@ fn dispatch(app: &tauri::AppHandle, method: &str, args: Value) -> Result<Value, 
             if let Some(files) = app
                 .dialog()
                 .file()
-                .add_filter(
-                    "Media",
-                    &[
-                        "mp4", "mkv", "mov", "webm", "avi", "m4v", "wmv", "mp3", "m4a", "aac",
-                        "wav", "flac", "ogg", "opus", "wma", "jpg", "jpeg", "png", "webp", "bmp",
-                        "tif", "tiff", "gif", "avif",
-                    ],
-                )
+                .add_filter("Media", &engine::media_extensions())
                 .add_filter("All files", &["*"])
                 .blocking_pick_files()
             {
@@ -150,6 +143,7 @@ fn dispatch(app: &tauri::AppHandle, method: &str, args: Value) -> Result<Value, 
                 }
             }
         }
+        "dismiss_error" => queue.error(""),
         "use_source_folder" => queue.update_settings(json!({"output_dir":""})),
         "update_settings" => queue.update_settings(args[0].clone()),
         "start_queue" => queue.start_queue(None),

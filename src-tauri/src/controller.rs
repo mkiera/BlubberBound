@@ -37,12 +37,11 @@ fn identity(path: &Path) -> Result<Identity, String> {
 pub fn replace_file(source: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{
             MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
         };
-        let from: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-        let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let from = engine::wide_path(source).map_err(|e| e.to_string())?;
+        let to = engine::wide_path(target).map_err(|e| e.to_string())?;
         if unsafe {
             MoveFileExW(
                 from.as_ptr(),
@@ -99,6 +98,19 @@ fn text(value: &Value, key: &str) -> String {
 fn new_job(source: &Path) -> Value {
     json!({"id":uuid::Uuid::new_v4().simple().to_string(),"source":source.to_string_lossy(),"name":source.file_name().unwrap_or_default().to_string_lossy(),"kind":"","original_size":0,"status":"probing","percent":0,"stage":"Reading file","error":"","output":"","output_size":0,"duration":0.0,"elapsed_seconds":-1,"width":0,"height":0})
 }
+// Earlier versions saved paths in the \\?\ form, which other programs may not open.
+fn plain_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return path.into();
+    };
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        format!(r"\\{share}")
+    } else if rest.as_bytes().get(1..3) == Some(br":\") {
+        rest.into()
+    } else {
+        path.into()
+    }
+}
 fn merge(target: &mut Value, source: &Value) {
     if let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) {
         target.extend(source.clone());
@@ -131,6 +143,8 @@ fn checked_settings(value: &Value) -> Result<Value, String> {
     Ok(checked)
 }
 
+const NO_OUTPUT_FOLDER: &str =
+    "The output folder is unavailable. Choose another folder or use each file’s original folder.";
 const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
 
 fn temp_name(name: &str, prefix: &str) -> bool {
@@ -160,6 +174,16 @@ fn app_temp_folder(path: &Path, replace: bool) -> Option<std::time::SystemTime> 
         newest = newest.max(modified);
     }
     (staged <= 1).then_some(newest)
+}
+fn remove_stale_previews(state: &Path, age: Duration) {
+    for entry in fs::read_dir(state).into_iter().flatten().flatten() {
+        let stale = real_dir(&entry.path())
+            .and_then(|meta| meta.modified().ok()?.elapsed().ok())
+            .is_some_and(|elapsed| elapsed >= age);
+        if stale && temp_name(&entry.file_name().to_string_lossy(), "preview-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
 }
 // A .compress-replace folder only ever holds the new output before it is moved over the old one.
 fn remove_stale_temp_folders(folders: Vec<PathBuf>, age: Duration) {
@@ -237,7 +261,7 @@ impl Controller {
                                 ) {
                                     continue;
                                 }
-                                let mut job = new_job(Path::new(source));
+                                let mut job = new_job(Path::new(&plain_path(source)));
                                 for key in [
                                     "id",
                                     "name",
@@ -259,6 +283,9 @@ impl Controller {
                                         job[key] = item[key].clone();
                                     }
                                 }
+                                job["output"] = json!(plain_path(&text(&job, "output")));
+                                job["preserved_original"] =
+                                    json!(item["preserved_original"] == true);
                                 if !terminal(&job) {
                                     merge(
                                         &mut job,
@@ -297,13 +324,21 @@ impl Controller {
             }
             folders
         };
-        thread::spawn(move || remove_stale_temp_folders(folders, STALE_TEMP_AGE));
+        let state_folder = controller.path.parent().map(Path::to_path_buf);
+        thread::spawn(move || {
+            if let Some(folder) = state_folder {
+                remove_stale_previews(&folder, STALE_TEMP_AGE);
+            }
+            remove_stale_temp_folders(folders, STALE_TEMP_AGE);
+        });
         let owner = controller.clone();
         thread::spawn(move || {
             let jobs = owner.inner.lock().unwrap().jobs.clone();
             for job in jobs {
-                if matches!(job["kind"].as_str(), Some("video" | "audio"))
-                    && job["duration"].as_f64().unwrap_or(0.0) <= 0.0
+                let unread = job["kind"] == "" && job["status"] == "pending";
+                if unread
+                    || matches!(job["kind"].as_str(), Some("video" | "audio"))
+                        && job["duration"].as_f64().unwrap_or(0.0) <= 0.0
                 {
                     if let Ok(info) = engine::probe(Path::new(&text(&job, "source"))) {
                         let mut state = owner.inner.lock().unwrap();
@@ -316,6 +351,10 @@ impl Controller {
                                 if let Some(value) = info.get(key) {
                                     current[key] = value.clone();
                                 }
+                            }
+                            if unread {
+                                current["kind"] = info["kind"].clone();
+                                current["original_size"] = info["size"].clone();
                             }
                         }
                     }
@@ -372,7 +411,7 @@ impl Controller {
         let mut candidates = vec![];
         let mut skipped = 0;
         for value in paths {
-            match fs::canonicalize(value) {
+            match std::path::absolute(value) {
                 Ok(path) if path.is_dir() => match fs::read_dir(path) {
                     Ok(entries) => {
                         let mut files: Vec<_> = entries
@@ -504,7 +543,7 @@ impl Controller {
                         && !s.replacements.contains_key(&text(j, "id"))
                 })
             {
-                s.error = "The output folder is unavailable. Choose another folder or use each file’s original folder.".into();
+                s.error = NO_OUTPUT_FOLDER.into();
                 return;
             }
             s.running = true;
@@ -599,11 +638,13 @@ impl Controller {
                 {
                     let mut s = self.inner.lock().unwrap();
                     if let Some(current) = s.jobs.iter_mut().find(|j| j["id"] == id) {
-                        current["kind"] = info["kind"].clone();
                         current["original_size"] = info["size"].clone();
+                        for key in ["kind", "duration", "width", "height"] {
+                            current[key] = info[key].clone();
+                        }
                     }
                 }
-                if let Some((target, expected)) = replacement.take() {
+                if let Some(target) = replacement.as_ref().map(|(target, _)| target.clone()) {
                     let temp = tempfile::Builder::new()
                         .prefix(".compress-replace-")
                         .tempdir_in(target.parent().ok_or("No output folder")?)
@@ -624,12 +665,16 @@ impl Controller {
                         result["warning"] = json!("Previous compressed copy kept: no smaller output passed the quality checks.");
                         return Ok(result);
                     }
-                    if identity(&target).map_err(|e| format!("Checking previous output: {e}"))?
-                        != expected
+                    let current =
+                        identity(&target).map_err(|e| format!("Checking previous output: {e}"))?;
+                    // Taking the confirmed identity also closes its handle, which would block the move.
+                    if !replacement
+                        .take()
+                        .is_some_and(|(_, expected)| expected == current)
                     {
                         return Err("The previous output changed after confirmation. It was kept. Try again.".into());
                     }
-                    drop(expected);
+                    drop(current);
                     replace_file(&staged, &target)
                         .map_err(|e| format!("Replacing previous output: {e}"))?;
                     result["path"] = json!(target.to_string_lossy());
@@ -653,6 +698,10 @@ impl Controller {
                         }
                     }
                 }
+            }
+            if let (Err(_), Some(replacement)) = (&result, replacement) {
+                // Retry then replaces the same output instead of adding a copy.
+                s.replacements.insert(id.clone(), replacement);
             }
             let closed = s.closed;
             if let Some(current) = s.jobs.iter_mut().find(|j| j["id"] == id) {
@@ -725,6 +774,10 @@ impl Controller {
             }
             _ => {}
         }
+        let Inner {
+            jobs, replacements, ..
+        } = &mut *s;
+        replacements.retain(|id, _| jobs.iter().any(|j| j["id"] == *id));
         self.save(&mut s);
     }
     pub fn job_path(&self, id: &str, output: bool) -> Result<PathBuf, String> {
@@ -768,6 +821,10 @@ impl Controller {
                 .find(|j| j["id"] == id && j["status"] == "completed")
                 .cloned()
                 .ok_or("Choose a completed file to compress again.")?;
+            let folder = text(&s.settings, "output_dir");
+            if action == "copy" && !folder.is_empty() && !Path::new(&folder).is_dir() {
+                return Err(NO_OUTPUT_FOLDER.into());
+            }
             if s.jobs.len() >= 500 {
                 return Err("Clear finished items before adding another compression.".into());
             }
@@ -777,7 +834,7 @@ impl Controller {
             {
                 return Err("This source already has a queued compression.".into());
             }
-            let source = fs::canonicalize(text(&old, "source")).map_err(|e| e.to_string())?;
+            let source = PathBuf::from(text(&old, "source"));
             let mut job = new_job(&source);
             for key in ["kind", "duration", "width", "height"] {
                 job[key] = old[key].clone();
@@ -806,6 +863,8 @@ impl Controller {
                             .into(),
                     );
                 }
+                // A skipped replacement of this file still holds it open, which would block the move.
+                s.replacements.retain(|_, (other, _)| *other != target);
                 let fingerprint = identity(&target)?;
                 s.replacements.insert(id.clone(), (target, fingerprint));
             }
@@ -958,6 +1017,28 @@ mod tests {
         assert_eq!(saved["future"], 42);
         assert_eq!(saved["settings"]["future_option"], 9);
         assert_eq!(saved["jobs"][0]["elapsed_seconds"], 337);
+    }
+    #[test]
+    fn restores_plain_paths_and_kept_originals() {
+        for (saved, plain) in [
+            (r"\\?\C:\clips\a.mp4", r"C:\clips\a.mp4"),
+            (r"\\?\UNC\server\share\a.mp4", r"\\server\share\a.mp4"),
+            (r"\\?\Volume{1}\a.mp4", r"\\?\Volume{1}\a.mp4"),
+            (r"C:\a.mp4", r"C:\a.mp4"),
+            ("", ""),
+        ] {
+            assert_eq!(plain_path(saved), plain);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let saved = r"\\?\C:\a.mp4";
+        fs::write(&path, json!({"jobs":[{"source":saved,"output":saved,"status":"completed","preserved_original":true}]}).to_string()).unwrap();
+        let owner = Controller::new(path);
+        let job = owner.snapshot()["jobs"][0].clone();
+        assert_eq!(job["source"], r"C:\a.mp4");
+        assert_eq!(job["output"], r"C:\a.mp4");
+        assert_eq!(job["preserved_original"], true);
+        owner.close();
     }
     #[test]
     fn invalid_settings_do_not_replace_previous() {
@@ -1396,7 +1477,16 @@ mod tests {
         owner.cancel_current();
         wait_for(&owner, |s| s["running"] == false);
         assert_eq!(owner.snapshot()["jobs"][1]["status"], "cancelled");
-        assert_eq!(fs::read(output).unwrap(), bytes);
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        owner.update_settings(json!({"preset":"ultrafast","scale_percent":50}));
+        let retried = text(&owner.snapshot()["jobs"][1], "id");
+        owner.mutate_job("retry_job", &retried);
+        owner.start_queue(None);
+        wait_for(&owner, |s| s["running"] == false);
+        let state = owner.snapshot();
+        assert_eq!(state["jobs"][1]["status"], "completed", "{state}");
+        assert_eq!(state["jobs"][1]["output"], completed["output"]);
+        assert_ne!(fs::read(&output).unwrap(), bytes);
         owner.close();
     }
 

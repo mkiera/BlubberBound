@@ -70,7 +70,7 @@ function previewSettingsChanged(previous, current) {
 }
 
 function canReplaceOutput(job, settings) {
-    if (!job?.output || job.preserved_original || job.output === job.source) return false;
+    if (!job?.output || job.output === job.source) return false;
     const format = settings?.[`${job?.kind}_format`];
     const extension = format === 'jpeg' ? 'jpg' : format;
     return Boolean(job?.output && extension && job.output.toLowerCase().endsWith(`.${extension}`));
@@ -103,7 +103,7 @@ if (typeof document !== 'undefined' && new URLSearchParams(window.location.searc
     const clone = value => JSON.parse(JSON.stringify(value));
     const demoResult = async () => ({ok: true, error: 'Demo preview only. Open the desktop app to process files.'});
     window.desktop = {api: {
-        get_state: async () => clone(previewState), get_updates: async () => clone(previewUpdates),
+        get_state: async () => clone(previewState), dismiss_error: async () => clone(previewState), get_updates: async () => clone(previewUpdates),
         update_settings: async settings => { Object.assign(previewState.settings, settings); return clone(previewState); },
         add_files: demoResult, add_folder: demoResult, choose_output: demoResult,
         use_source_folder: async () => { previewState.settings.output_dir = ''; return clone(previewState); },
@@ -140,6 +140,8 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
     let state = null;
     let ready = false;
     let busy = 0;
+    let saving = 0;
+    let shownError = '';
     let commands = Promise.resolve();
     let polling = false;
     let settingsDirty = false;
@@ -155,6 +157,11 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
         for (const [dialog, error] of [['app-settings-dialog', 'settings-error'], ['advanced-dialog', 'advanced-error'], ['preview-dialog', 'preview-error'], ['rerun-dialog', 'rerun-error']]) {
             if ($(dialog).open) { $(error).textContent = text; $(error).hidden = !text; }
         }
+    }
+
+    // A settings save starts when a field loses focus, so it must not disable the button being clicked.
+    function locked() {
+        return !ready || busy > saving;
     }
 
     function readSettings() {
@@ -381,7 +388,7 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
         buttons.retry_job.hidden = !['failed', 'cancelled'].includes(job.status);
         buttons.compress_again.hidden = !done || !job.output;
         buttons.remove_job.hidden = active.has(job.status);
-        for (const button of Object.values(buttons)) button.disabled = busy > 0 || !ready;
+        for (const button of Object.values(buttons)) button.disabled = locked();
         const processing = state.running || state.preview?.status === 'running';
         buttons.quality_preview.hidden = $('compression-mode').value === 'auto' || active.has(job.status) || !['video', 'audio', 'image'].includes(job.kind);
         buttons.quality_preview.disabled ||= processing || !state.tools?.ffmpeg || !state.tools?.ffprobe;
@@ -396,7 +403,9 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
         productName = next.branding?.display_name || productName;
         $('product-name').textContent = productName;
         document.title = productName;
-        if (next.error) message(next.error);
+        if (next.error && next.error !== shownError) message(next.error);
+        else if (!next.error && shownError && $('notice-text').textContent === shownError) message('');
+        shownError = next.error || '';
         $('version').textContent = next.version ? `v${next.version}` : '';
         renderUpdates(next.updates);
         renderSettings(next.settings);
@@ -417,13 +426,13 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
         document.querySelector('.queue-panel').classList.toggle('has-jobs', count > 0);
         $('queue-count').textContent = `${count} ${count === 1 ? 'file' : 'files'}`;
         $('empty-queue').hidden = count > 0;
-        for (const id of ['add-files', 'add-folder']) $(id).disabled = !available;
-        for (const id of ['choose-output', 'use-source', 'open-advanced']) $(id).disabled = !available || processing || (id === 'open-advanced' && $('compression-mode').value === 'auto');
+        for (const id of ['add-files', 'add-folder']) $(id).disabled = locked();
+        for (const id of ['choose-output', 'use-source', 'open-advanced']) $(id).disabled = locked() || processing || (id === 'open-advanced' && $('compression-mode').value === 'auto');
         $('settings-fields').disabled = !available || processing;
         $('advanced-fields').disabled = !available || processing;
         $('save-advanced').disabled = !available || processing;
-        $('clear-finished').disabled = !available || processing || !next.jobs.some(job => terminal.has(job.status));
-        $('start-queue').disabled = !available || (!hasPending && !hasCompleted) || processing || !next.tools?.ffmpeg || !next.tools?.ffprobe;
+        $('clear-finished').disabled = locked() || processing || !next.jobs.some(job => ['completed', 'cancelled'].includes(job.status));
+        $('start-queue').disabled = locked() || (!hasPending && !hasCompleted) || processing || !next.tools?.ffmpeg || !next.tools?.ffprobe;
         $('start-queue').firstChild.textContent = !hasPending && hasCompleted ? 'Compress again ' : 'Start compressing ';
         $('start-queue').hidden = next.running;
         $('running-actions').hidden = !next.running;
@@ -463,7 +472,7 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
     }
 
     function renderUpdates(updates) {
-        $('open-updates').disabled = !ready || busy > 0;
+        $('open-updates').disabled = locked();
         if (!updates) return;
         $('settings-channel').disabled = !ready || busy > 0;
         $('settings-automatic').disabled = !ready || busy > 0;
@@ -490,7 +499,9 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
 
     function command(method, ...args) {
         if (!ready) return Promise.resolve();
+        const save = method === 'update_settings' ? 1 : 0;
         busy++;
+        saving += save;
         if (state) render(state);
         commands = commands.catch(() => {}).then(async () => {
             try {
@@ -502,6 +513,7 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
                 message(error.message || String(error));
             } finally {
                 busy--;
+                saving -= save;
                 if (state) render(state);
             }
         });
@@ -547,7 +559,7 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
         refresh();
     }
 
-    $('dismiss-notice').addEventListener('click', () => message(''));
+    $('dismiss-notice').addEventListener('click', () => { message(''); command('dismiss_error'); });
     $('open-settings').addEventListener('click', () => {
         $('settings-error').hidden = true;
         $('app-settings-dialog').showModal();
