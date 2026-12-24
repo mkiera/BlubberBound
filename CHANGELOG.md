@@ -4,6 +4,8 @@ Release headings use the complete version without a leading `v`. Tagged sections
 
 ## Unreleased
 
+## 1.1.2-beta.3 - 2026-12-24
+
 - Show in the main window why an update was not installed, such as a failed download or a running compression. The message was shown only in the Updates window.
 
 ## 1.1.2-beta.2 - 2026-12-24
