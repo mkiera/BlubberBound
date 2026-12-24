@@ -37,12 +37,11 @@ fn identity(path: &Path) -> Result<Identity, String> {
 pub fn replace_file(source: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{
             MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
         };
-        let from: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-        let to: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let from = engine::wide_path(source).map_err(|e| e.to_string())?;
+        let to = engine::wide_path(target).map_err(|e| e.to_string())?;
         if unsafe {
             MoveFileExW(
                 from.as_ptr(),
@@ -99,6 +98,19 @@ fn text(value: &Value, key: &str) -> String {
 fn new_job(source: &Path) -> Value {
     json!({"id":uuid::Uuid::new_v4().simple().to_string(),"source":source.to_string_lossy(),"name":source.file_name().unwrap_or_default().to_string_lossy(),"kind":"","original_size":0,"status":"probing","percent":0,"stage":"Reading file","error":"","output":"","output_size":0,"duration":0.0,"elapsed_seconds":-1,"width":0,"height":0})
 }
+// Earlier versions saved paths in the \\?\ form, which other programs may not open.
+fn plain_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return path.into();
+    };
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        format!(r"\\{share}")
+    } else if rest.as_bytes().get(1..3) == Some(br":\") {
+        rest.into()
+    } else {
+        path.into()
+    }
+}
 fn merge(target: &mut Value, source: &Value) {
     if let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) {
         target.extend(source.clone());
@@ -129,6 +141,75 @@ fn checked_settings(value: &Value) -> Result<Value, String> {
     let mut checked = settings::validate(&compression)?;
     checked["output_dir"] = json!(folder);
     Ok(checked)
+}
+
+const NO_OUTPUT_FOLDER: &str =
+    "The output folder is unavailable. Choose another folder or use each file’s original folder.";
+const STALE_TEMP_AGE: Duration = Duration::from_secs(3600);
+
+fn temp_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+fn real_dir(path: &Path) -> Option<fs::Metadata> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+}
+fn app_temp_folder(path: &Path, replace: bool) -> Option<std::time::SystemTime> {
+    let mut newest = real_dir(path)?.modified().ok()?;
+    let mut staged = 0;
+    for entry in fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        let meta = fs::symlink_metadata(entry.path()).ok()?;
+        let modified = if meta.is_file() && (replace || name.starts_with("output.")) {
+            staged += usize::from(replace);
+            meta.modified().ok()?
+        } else if replace && temp_name(&name, ".blubberbound-") {
+            app_temp_folder(&entry.path(), false)?
+        } else {
+            return None;
+        };
+        newest = newest.max(modified);
+    }
+    (staged <= 1).then_some(newest)
+}
+fn remove_stale_previews(state: &Path, age: Duration) {
+    for entry in fs::read_dir(state).into_iter().flatten().flatten() {
+        let stale = real_dir(&entry.path())
+            .and_then(|meta| meta.modified().ok()?.elapsed().ok())
+            .is_some_and(|elapsed| elapsed >= age);
+        if stale && temp_name(&entry.file_name().to_string_lossy(), "preview-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+// A .compress-replace folder only ever holds the new output before it is moved over the old one.
+fn remove_stale_temp_folders(folders: Vec<PathBuf>, age: Duration) {
+    let mut seen = vec![];
+    for folder in folders {
+        if folder.as_os_str().is_empty() || real_dir(&folder).is_none() || seen.contains(&folder) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let replace = temp_name(&name, ".compress-replace-");
+            if !replace && !temp_name(&name, ".blubberbound-") {
+                continue;
+            }
+            let stale = app_temp_folder(&entry.path(), replace)
+                .and_then(|newest| newest.elapsed().ok())
+                .is_some_and(|elapsed| elapsed >= age);
+            if stale {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        seen.push(folder);
+    }
 }
 
 impl Controller {
@@ -180,7 +261,7 @@ impl Controller {
                                 ) {
                                     continue;
                                 }
-                                let mut job = new_job(Path::new(source));
+                                let mut job = new_job(Path::new(&plain_path(source)));
                                 for key in [
                                     "id",
                                     "name",
@@ -202,6 +283,9 @@ impl Controller {
                                         job[key] = item[key].clone();
                                     }
                                 }
+                                job["output"] = json!(plain_path(&text(&job, "output")));
+                                job["preserved_original"] =
+                                    json!(item["preserved_original"] == true);
                                 if !terminal(&job) {
                                     merge(
                                         &mut job,
@@ -228,12 +312,33 @@ impl Controller {
             cancel: AtomicBool::new(false),
             preview_cancel: AtomicBool::new(false),
         });
+        let folders = {
+            let s = controller.inner.lock().unwrap();
+            let mut folders = vec![PathBuf::from(text(&s.settings, "output_dir"))];
+            for job in &s.jobs {
+                for key in ["source", "output"] {
+                    if let Some(parent) = Path::new(&text(job, key)).parent() {
+                        folders.push(parent.to_path_buf());
+                    }
+                }
+            }
+            folders
+        };
+        let state_folder = controller.path.parent().map(Path::to_path_buf);
+        thread::spawn(move || {
+            if let Some(folder) = state_folder {
+                remove_stale_previews(&folder, STALE_TEMP_AGE);
+            }
+            remove_stale_temp_folders(folders, STALE_TEMP_AGE);
+        });
         let owner = controller.clone();
         thread::spawn(move || {
             let jobs = owner.inner.lock().unwrap().jobs.clone();
             for job in jobs {
-                if matches!(job["kind"].as_str(), Some("video" | "audio"))
-                    && job["duration"].as_f64().unwrap_or(0.0) <= 0.0
+                let unread = job["kind"] == "" && job["status"] == "pending";
+                if unread
+                    || matches!(job["kind"].as_str(), Some("video" | "audio"))
+                        && job["duration"].as_f64().unwrap_or(0.0) <= 0.0
                 {
                     if let Ok(info) = engine::probe(Path::new(&text(&job, "source"))) {
                         let mut state = owner.inner.lock().unwrap();
@@ -246,6 +351,10 @@ impl Controller {
                                 if let Some(value) = info.get(key) {
                                     current[key] = value.clone();
                                 }
+                            }
+                            if unread {
+                                current["kind"] = info["kind"].clone();
+                                current["original_size"] = info["size"].clone();
                             }
                         }
                     }
@@ -302,7 +411,7 @@ impl Controller {
         let mut candidates = vec![];
         let mut skipped = 0;
         for value in paths {
-            match fs::canonicalize(value) {
+            match std::path::absolute(value) {
                 Ok(path) if path.is_dir() => match fs::read_dir(path) {
                     Ok(entries) => {
                         let mut files: Vec<_> = entries
@@ -394,7 +503,10 @@ impl Controller {
         match checked_settings(&candidate) {
             Ok(checked) => {
                 let folder = text(&checked, "output_dir");
-                if !folder.is_empty() && !Path::new(&folder).is_dir() {
+                if folder != text(&s.settings, "output_dir")
+                    && !folder.is_empty()
+                    && !Path::new(&folder).is_dir()
+                {
                     s.error = "The output folder is unavailable. Choose another folder.".into();
                     return;
                 }
@@ -420,6 +532,18 @@ impl Controller {
                     && only.as_ref().map_or(true, |id| j["id"] == *id)
             }) {
                 s.error = "Add files or retry a failed item first.".into();
+                return;
+            }
+            let folder = text(&s.settings, "output_dir");
+            if !folder.is_empty()
+                && !Path::new(&folder).is_dir()
+                && s.jobs.iter().any(|j| {
+                    matches!(j["status"].as_str(), Some("pending" | "probing"))
+                        && only.as_ref().map_or(true, |id| j["id"] == *id)
+                        && !s.replacements.contains_key(&text(j, "id"))
+                })
+            {
+                s.error = NO_OUTPUT_FOLDER.into();
                 return;
             }
             s.running = true;
@@ -514,11 +638,13 @@ impl Controller {
                 {
                     let mut s = self.inner.lock().unwrap();
                     if let Some(current) = s.jobs.iter_mut().find(|j| j["id"] == id) {
-                        current["kind"] = info["kind"].clone();
                         current["original_size"] = info["size"].clone();
+                        for key in ["kind", "duration", "width", "height"] {
+                            current[key] = info[key].clone();
+                        }
                     }
                 }
-                if let Some((target, expected)) = replacement.take() {
+                if let Some(target) = replacement.as_ref().map(|(target, _)| target.clone()) {
                     let temp = tempfile::Builder::new()
                         .prefix(".compress-replace-")
                         .tempdir_in(target.parent().ok_or("No output folder")?)
@@ -539,12 +665,16 @@ impl Controller {
                         result["warning"] = json!("Previous compressed copy kept: no smaller output passed the quality checks.");
                         return Ok(result);
                     }
-                    if identity(&target).map_err(|e| format!("Checking previous output: {e}"))?
-                        != expected
+                    let current =
+                        identity(&target).map_err(|e| format!("Checking previous output: {e}"))?;
+                    // Taking the confirmed identity also closes its handle, which would block the move.
+                    if !replacement
+                        .take()
+                        .is_some_and(|(_, expected)| expected == current)
                     {
                         return Err("The previous output changed after confirmation. It was kept. Try again.".into());
                     }
-                    drop(expected);
+                    drop(current);
                     replace_file(&staged, &target)
                         .map_err(|e| format!("Replacing previous output: {e}"))?;
                     result["path"] = json!(target.to_string_lossy());
@@ -569,11 +699,20 @@ impl Controller {
                     }
                 }
             }
+            if let (Err(_), Some(replacement)) = (&result, replacement) {
+                // Retry then replaces the same output instead of adding a copy.
+                s.replacements.insert(id.clone(), replacement);
+            }
+            let closed = s.closed;
             if let Some(current) = s.jobs.iter_mut().find(|j| j["id"] == id) {
                 match result {
                     Ok(result) => merge(
                         current,
                         &json!({"status":"completed","stage":result["warning"].as_str().unwrap_or("Completed"),"warning":result["warning"],"preserved_original":result["preserved_original"] == true,"percent":100,"output":result["path"],"output_size":result["size"],"elapsed_seconds":started.elapsed().as_secs()}),
+                    ),
+                    Err(_) if closed => merge(
+                        current,
+                        &json!({"status":"pending","stage":"Ready to retry after restart","percent":0,"error":""}),
                     ),
                     Err(error) => {
                         let cancelled = self.cancel.load(Ordering::SeqCst)
@@ -635,6 +774,10 @@ impl Controller {
             }
             _ => {}
         }
+        let Inner {
+            jobs, replacements, ..
+        } = &mut *s;
+        replacements.retain(|id, _| jobs.iter().any(|j| j["id"] == *id));
         self.save(&mut s);
     }
     pub fn job_path(&self, id: &str, output: bool) -> Result<PathBuf, String> {
@@ -678,6 +821,10 @@ impl Controller {
                 .find(|j| j["id"] == id && j["status"] == "completed")
                 .cloned()
                 .ok_or("Choose a completed file to compress again.")?;
+            let folder = text(&s.settings, "output_dir");
+            if action == "copy" && !folder.is_empty() && !Path::new(&folder).is_dir() {
+                return Err(NO_OUTPUT_FOLDER.into());
+            }
             if s.jobs.len() >= 500 {
                 return Err("Clear finished items before adding another compression.".into());
             }
@@ -687,7 +834,7 @@ impl Controller {
             {
                 return Err("This source already has a queued compression.".into());
             }
-            let source = fs::canonicalize(text(&old, "source")).map_err(|e| e.to_string())?;
+            let source = PathBuf::from(text(&old, "source"));
             let mut job = new_job(&source);
             for key in ["kind", "duration", "width", "height"] {
                 job[key] = old[key].clone();
@@ -716,6 +863,8 @@ impl Controller {
                             .into(),
                     );
                 }
+                // A skipped replacement of this file still holds it open, which would block the move.
+                s.replacements.retain(|_, (other, _)| *other != target);
                 let fingerprint = identity(&target)?;
                 s.replacements.insert(id.clone(), (target, fingerprint));
             }
@@ -870,12 +1019,172 @@ mod tests {
         assert_eq!(saved["jobs"][0]["elapsed_seconds"], 337);
     }
     #[test]
+    fn restores_plain_paths_and_kept_originals() {
+        for (saved, plain) in [
+            (r"\\?\C:\clips\a.mp4", r"C:\clips\a.mp4"),
+            (r"\\?\UNC\server\share\a.mp4", r"\\server\share\a.mp4"),
+            (r"\\?\Volume{1}\a.mp4", r"\\?\Volume{1}\a.mp4"),
+            (r"C:\a.mp4", r"C:\a.mp4"),
+            ("", ""),
+        ] {
+            assert_eq!(plain_path(saved), plain);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let saved = r"\\?\C:\a.mp4";
+        fs::write(&path, json!({"jobs":[{"source":saved,"output":saved,"status":"completed","preserved_original":true}]}).to_string()).unwrap();
+        let owner = Controller::new(path);
+        let job = owner.snapshot()["jobs"][0].clone();
+        assert_eq!(job["source"], r"C:\a.mp4");
+        assert_eq!(job["output"], r"C:\a.mp4");
+        assert_eq!(job["preserved_original"], true);
+        owner.close();
+    }
+    #[test]
     fn invalid_settings_do_not_replace_previous() {
         let dir = tempfile::tempdir().unwrap();
         let owner = Controller::new(dir.path().join("state.json"));
         owner.update_settings(json!({"target_mb":-1}));
         assert_eq!(owner.snapshot()["settings"]["target_mb"], 10);
         assert!(!text(&owner.snapshot(), "error").is_empty());
+    }
+    #[test]
+    fn missing_saved_output_folder_allows_settings_and_refuses_start_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let missing = dir.path().join("unplugged");
+        let jobs: Vec<Value> = ["a.mp4", "b.mp4"]
+            .iter()
+            .map(|name| json!({"source":dir.path().join(name),"status":"pending","kind":"video"}))
+            .collect();
+        fs::write(
+            &path,
+            json!({"settings":{"output_dir":missing},"jobs":jobs}).to_string(),
+        )
+        .unwrap();
+        let owner = Controller::new(path);
+        owner.update_settings(json!({"target_mb":25}));
+        let state = owner.snapshot();
+        assert_eq!(state["settings"]["target_mb"], 25.0, "{state}");
+        assert_eq!(state["error"], "");
+        owner.update_settings(json!({"output_dir":dir.path().join("also-missing")}));
+        assert!(text(&owner.snapshot(), "error").contains("output folder"));
+        assert_eq!(owner.snapshot()["settings"]["output_dir"], json!(missing));
+        owner.start_queue(None);
+        let state = owner.snapshot();
+        assert_eq!(state["running"], false);
+        assert!(text(&state, "error").contains("output folder"), "{state}");
+        assert!(state["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|job| job["status"] == "pending"));
+        owner.close();
+    }
+    fn age(path: &Path) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(7200);
+        let mut options = fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.access_mode(0x100).custom_flags(0x02000000);
+        }
+        #[cfg(not(windows))]
+        options.read(true);
+        if path.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                age(&entry.unwrap().path());
+            }
+        }
+        options.open(path).unwrap().set_modified(old).unwrap();
+    }
+    fn temp_folder(parent: &Path, name: &str, files: &[&str]) -> PathBuf {
+        let path = parent.join(name);
+        fs::create_dir_all(&path).unwrap();
+        for file in files {
+            let file = path.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"partial").unwrap();
+        }
+        path
+    }
+    #[test]
+    fn startup_removes_only_stale_app_temp_folders_in_known_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sources, outputs, chosen, other) = (
+            dir.path().join("sources"),
+            dir.path().join("outputs"),
+            dir.path().join("chosen"),
+            dir.path().join("other"),
+        );
+        for folder in [&sources, &outputs, &chosen, &other] {
+            fs::create_dir(folder).unwrap();
+        }
+        let encode = temp_folder(
+            &sources,
+            ".blubberbound-a1B2c3",
+            &["output.mp4", "output.best"],
+        );
+        let replace = temp_folder(
+            &outputs,
+            ".compress-replace-Zz9Yy8",
+            &["clip_compressed.mp4"],
+        );
+        temp_folder(
+            &replace,
+            ".blubberbound-Qq1Ww2",
+            &["output.mp4", "output.ssim-stats"],
+        );
+        let chosen_encode = temp_folder(&chosen, ".blubberbound-x7x7x7", &[]);
+        let keep = [
+            temp_folder(&other, ".blubberbound-o0o0o0", &["output.mp4"]),
+            temp_folder(&sources, ".blubberbound-long123", &["output.mp4"]),
+            temp_folder(&sources, ".blubberbound-b1b1b1", &["holiday.mp4"]),
+            temp_folder(
+                &sources,
+                ".blubberbound-c1c1c1",
+                &["output.mp4", "nested/output.mp4"],
+            ),
+            temp_folder(
+                &outputs,
+                ".compress-replace-d1d1d1",
+                &["one.mp4", "two.mp4"],
+            ),
+            temp_folder(&outputs, ".compress-backup-e1e1e1", &["output.mp4"]),
+        ];
+        fs::write(sources.join(".blubberbound-f1f1f1"), b"user file").unwrap();
+        for path in [&encode, &replace, &chosen_encode].into_iter().chain(&keep) {
+            age(path);
+        }
+        let fresh = temp_folder(&sources, ".blubberbound-g1g1g1", &["output.mp4"]);
+        let path = dir.path().join("state.json");
+        fs::write(
+            &path,
+            json!({"settings":{"output_dir":chosen},"jobs":[
+                {"source":sources.join("clip.mp4"),"status":"completed","output":outputs.join("clip_compressed.mp4")},
+                {"source":"relative.mp4","status":"pending"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let owner = Controller::new(path);
+        let until = Instant::now() + Duration::from_secs(10);
+        while [&encode, &replace, &chosen_encode]
+            .iter()
+            .any(|p| p.exists())
+        {
+            assert!(
+                Instant::now() < until,
+                "Stale temp folders were not removed"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        thread::sleep(Duration::from_millis(100));
+        for path in keep.iter().chain([&fresh]) {
+            assert!(path.exists(), "{path:?} was removed");
+        }
+        assert!(sources.join(".blubberbound-f1f1f1").is_file());
+        owner.close();
     }
     #[test]
     fn installer_reservation_blocks_processing() {
@@ -1168,7 +1477,65 @@ mod tests {
         owner.cancel_current();
         wait_for(&owner, |s| s["running"] == false);
         assert_eq!(owner.snapshot()["jobs"][1]["status"], "cancelled");
-        assert_eq!(fs::read(output).unwrap(), bytes);
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+        owner.update_settings(json!({"preset":"ultrafast","scale_percent":50}));
+        let retried = text(&owner.snapshot()["jobs"][1], "id");
+        owner.mutate_job("retry_job", &retried);
+        owner.start_queue(None);
+        wait_for(&owner, |s| s["running"] == false);
+        let state = owner.snapshot();
+        assert_eq!(state["jobs"][1]["status"], "completed", "{state}");
+        assert_eq!(state["jobs"][1]["output"], completed["output"]);
+        assert_ne!(fs::read(&output).unwrap(), bytes);
         owner.close();
+    }
+
+    #[test]
+    fn closing_during_compression_keeps_running_file_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(source) = fixture(dir.path()) else {
+            return;
+        };
+        let state_path = dir.path().join("state.json");
+        let owner = Controller::new(state_path.clone());
+        owner.add_paths(vec![source.to_string_lossy().into_owned()]);
+        wait_for(&owner, |s| s["jobs"][0]["status"] == "pending");
+        owner.update_settings(json!({"advanced_enabled":true,"preset":"veryslow","encoder":"software","scale_percent":200}));
+        owner.start_queue(None);
+        wait_for(&owner, |s| s["jobs"][0]["status"] == "running");
+        owner.close();
+        assert!(!owner.busy());
+        let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(saved["jobs"][0]["status"], "pending", "{saved}");
+        let restored = Controller::new(state_path);
+        assert_eq!(restored.snapshot()["jobs"][0]["status"], "pending");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "source.mp4" && name != "state.json")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        restored.close();
+    }
+
+    #[test]
+    fn user_cancel_still_marks_running_file_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(source) = fixture(dir.path()) else {
+            return;
+        };
+        let state_path = dir.path().join("state.json");
+        let owner = Controller::new(state_path.clone());
+        owner.add_paths(vec![source.to_string_lossy().into_owned()]);
+        wait_for(&owner, |s| s["jobs"][0]["status"] == "pending");
+        owner.update_settings(json!({"advanced_enabled":true,"preset":"veryslow","encoder":"software","scale_percent":200}));
+        owner.start_queue(None);
+        wait_for(&owner, |s| s["jobs"][0]["status"] == "running");
+        owner.cancel_current();
+        wait_for(&owner, |s| s["running"] == false);
+        owner.close();
+        let restored = Controller::new(state_path);
+        assert_eq!(restored.snapshot()["jobs"][0]["status"], "cancelled");
+        restored.close();
     }
 }

@@ -4,6 +4,68 @@ Release headings use the complete version without a leading `v`. Tagged sections
 
 ## Unreleased
 
+## 1.1.2 - 2026-12-24
+
+- Fix Auto quality always keeping the original for WMV and FLV videos, for clips trimmed without re-encoding, for TIFF images and for PNG images with transparent areas.
+- Fix Auto quality failing for mono audio saved as Opus, Ogg or WebM, for videos with odd or non-square-pixel dimensions such as widescreen DVD files, for videos with transparency saved as WebM, for TIFF images saved as JPEG, and for videos saved to a folder whose path contains an apostrophe, comma, semicolon or square bracket.
+- Keep subtitles when Auto quality saves an MKV file.
+- Stop Auto quality from using the channel and sample rate choices saved in Advanced settings.
+- Save widescreen DVD and other non-square-pixel videos in a format that common players can open.
+- Keep the description and color profile of a TIFF image, instead of copying the whole file into the output, when Remove metadata is off.
+- Use the nearest supported bitrate for Ogg and Opus audio instead of failing.
+- Stop repeating the same encode up to six times when a file cannot reach its size limit.
+- Fix in-app update downloads that stopped after two minutes on slower connections. A download now fails only when it stalls for two minutes or runs longer than one hour.
+- Fix updates that stopped with "The application files are still in use" while FlipperClipper or a player opened from the app was still running.
+- Show in the main window why an update was not installed, such as a failed download or a running compression. The message was shown only in the Updates window.
+- Open the running window when you start BlubberBound again, and add any files you opened with it to that queue, instead of starting a second copy that overwrites the queue and settings.
+- Keep the file that was compressing queued when you close the app during a compression, so it restarts next time instead of showing as Cancelled.
+- Allow settings changes when the saved output folder is missing, and refuse to start the queue or Compress again with one clear message instead of failing each file.
+- Close an error message when you dismiss it, or when the problem is solved, instead of showing it again at once.
+- Start compressing on the first click after typing a size limit.
+- Replace the previous output when you retry a skipped or failed replacement, instead of adding another copy.
+- Show file locations as normal Windows paths, and pass them to FlipperClipper and other programs in that form.
+- List every supported file type in the Add files window.
+- Show the type, size and quality preview for files that were still being read when the app closed, and for failed files that you retry.
+- Keep showing "Original kept" after the app restarts.
+- Enable Clear finished only when it has something to clear.
+- Remove files the app no longer needs when it starts: downloaded update installers, unfinished downloads, old update logs, quality previews left after a crash, and its own temporary folders older than an hour in media folders.
+
+## 1.1.2-beta.3 - 2026-12-24
+
+- Show in the main window why an update was not installed, such as a failed download or a running compression. The message was shown only in the Updates window.
+
+## 1.1.2-beta.2 - 2026-12-24
+
+- Fix Auto quality always keeping the original for WMV and FLV videos, for clips trimmed without re-encoding, for TIFF images and for PNG images with transparent areas.
+- Fix Auto quality failing for mono audio saved as Opus, Ogg or WebM, for videos with odd or non-square-pixel dimensions such as widescreen DVD files, for videos with transparency saved as WebM, and for TIFF images saved as JPEG.
+- Keep subtitles when Auto quality saves an MKV file.
+- Stop Auto quality from using the channel and sample rate choices saved in Advanced settings.
+- Save widescreen DVD and other non-square-pixel videos in a format that common players can open.
+- Keep the description and color profile of a TIFF image, instead of copying the whole file into the output, when Remove metadata is off.
+- Use the nearest supported bitrate for Ogg and Opus audio instead of failing.
+- Stop repeating the same encode up to six times when a file cannot reach its size limit.
+- Close an error message when you dismiss it, or when the problem is solved, instead of showing it again at once.
+- Start compressing on the first click after typing a size limit.
+- Replace the previous output when you retry a skipped or failed replacement, instead of adding another copy.
+- Show file locations as normal Windows paths, and pass them to FlipperClipper and other programs in that form.
+- List every supported file type in the Add files window.
+- Show the type, size and quality preview for files that were still being read when the app closed, and for failed files that you retry.
+- Keep showing "Original kept" after the app restarts.
+- Stop leaving an extra queued file when Compress again cannot use the output folder.
+- Enable Clear finished only when it has something to clear.
+- Remove quality previews left in the app data folder after a crash.
+
+## 1.1.2-beta.1 - 2026-10-30
+
+- Remove downloaded update installers, unfinished downloads and old update logs when the app starts, and finish removing an unfinished download when the app closes during it.
+- Fix updates that stopped with "The application files are still in use" while FlipperClipper or a player opened from the app was still running.
+- Fix in-app update downloads that stopped after two minutes on slower connections. A download now fails only when it stalls for two minutes or runs longer than one hour.
+- Keep the file that was compressing queued when you close the app during a compression, so it restarts next time instead of showing as Cancelled.
+- Open the running window when you start BlubberBound again, and add any files you opened with it to that queue, instead of starting a second copy that overwrites the queue and settings.
+- Remove temporary folders left in media folders after a crash or forced close. Only the app's own folders older than an hour are removed at startup.
+- Allow settings changes when the saved output folder is missing, and refuse to start the queue once with a clear message instead of failing each file.
+- Fix Auto quality failing for videos saved to a folder whose path contains an apostrophe, comma, semicolon or square bracket.
+
 ## 1.1.1 - 2026-09-18
 
 - Keep output formats selectable in Auto quality and use the selected format for saved files.

@@ -1,4 +1,4 @@
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use semver::{BuildMetadata, Version};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 const MAX_INSTALLER: u64 = 300 * 1024 * 1024;
 const MAX_ARCHIVE: u64 = 350 * 1024 * 1024;
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(3600);
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or("")
@@ -344,6 +345,27 @@ impl Source {
             token: None,
         }
     }
+    fn get(&self, url: &reqwest::Url, binary: bool) -> RequestBuilder {
+        let mut request = self.client.get(url.clone());
+        // A request timeout caps the whole body. Binary reads keep the client timeout, which applies to each read.
+        if !binary {
+            request = request.timeout(Duration::from_secs(30));
+        }
+        request
+            .header(
+                "User-Agent",
+                format!("{}/{}", text(&self.profile["display_name"]), self.version),
+            )
+            .header(
+                "Accept",
+                if binary {
+                    "application/octet-stream"
+                } else {
+                    "application/vnd.github+json"
+                },
+            )
+            .header("X-GitHub-Api-Version", "2022-11-28")
+    }
     fn request(
         &mut self,
         url: &str,
@@ -366,23 +388,7 @@ impl Source {
             return Err("This repository is private. Sign in with GitHub CLI or set BLUBBERBOUND_GITHUB_TOKEN to an account with repository access.".into());
         }
         for _ in 0..8 {
-            let mut request = self
-                .client
-                .get(url.clone())
-                .timeout(Duration::from_secs(if binary { 120 } else { 30 }))
-                .header(
-                    "User-Agent",
-                    format!("{}/{}", text(&self.profile["display_name"]), self.version),
-                )
-                .header(
-                    "Accept",
-                    if binary {
-                        "application/octet-stream"
-                    } else {
-                        "application/vnd.github+json"
-                    },
-                )
-                .header("X-GitHub-Api-Version", "2022-11-28");
+            let mut request = self.get(&url, binary);
             if auth {
                 request = request.bearer_auth(self.token.as_ref().unwrap());
             }
@@ -633,7 +639,7 @@ fn copy_download(
             if cancel.load(Ordering::Relaxed) {
                 return Err("Update download cancelled.".into());
             }
-            if started.elapsed() > Duration::from_secs(600) {
+            if started.elapsed() > DOWNLOAD_LIMIT {
                 return Err("Update download timed out. Try again.".into());
             }
             let n = source
@@ -781,6 +787,40 @@ fn launch_installer(path: &Path, folder: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn prune_updates(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    let mut files = vec![];
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let log = name.starts_with("update-") && name.ends_with(".log");
+        let download = name.ends_with("-setup.exe")
+            || (name.starts_with('.') && (name.ends_with(".part") || name.ends_with(".zip")));
+        let modified = fs::symlink_metadata(entry.path())
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok());
+        if let (true, Some(modified)) = (log || download, modified) {
+            files.push((log, modified, entry.path()));
+        }
+    }
+    let newest_log = files
+        .iter()
+        .filter(|(log, ..)| *log)
+        .map(|(_, modified, _)| *modified)
+        .max();
+    for (log, modified, path) in files {
+        // A recent file can belong to a running installer or another copy's download.
+        let recent = modified
+            .elapsed()
+            .map_or(true, |age| age < Duration::from_secs(600));
+        if !recent && !(log && Some(modified) == newest_log) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 struct State {
     preferences: Value,
     rows: Vec<Value>,
@@ -804,6 +844,7 @@ struct Inner {
     cache: Mutex<HashMap<String, (f64, Value)>>,
     closed: AtomicBool,
     cancel: AtomicBool,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 #[derive(Clone)]
 pub struct Updater {
@@ -832,6 +873,7 @@ impl Updater {
             preferences["last_seen"] = json!(running);
         }
         let identity = json!({"version":running,"commit":"","branch":"","run_id":""});
+        prune_updates(&data_dir.join("updates"));
         let updater = Self {
             inner: Arc::new(Inner {
                 profile: profile.clone(),
@@ -841,6 +883,7 @@ impl Updater {
                 cache: Mutex::new(HashMap::new()),
                 closed: AtomicBool::new(false),
                 cancel: AtomicBool::new(false),
+                worker: Mutex::new(None),
                 state: Mutex::new(State {
                     preferences,
                     rows: vec![],
@@ -898,6 +941,15 @@ impl Updater {
             }
         });
     }
+    fn stop_install(state: &mut State, message: impl Into<String>, failed: bool) {
+        state.status = message.into();
+        state.download = json!({"active":false,"percent":0,"status":state.status,"failed":failed});
+    }
+    fn clear_install_message(state: &mut State) {
+        if state.download["active"] != true {
+            state.download = json!({"active":false,"percent":0,"status":""});
+        }
+    }
     fn save(&self, state: &mut State) {
         let result = (|| -> Result<(), String> {
             fs::create_dir_all(&self.inner.folder).map_err(|e| e.to_string())?;
@@ -954,6 +1006,7 @@ impl Updater {
             }
             if !quiet {
                 s.dismissed = Value::Null;
+                Self::clear_install_message(&mut s);
                 s.status = "Checking GitHub...".into();
             }
             s.armed = Value::Null;
@@ -987,12 +1040,16 @@ impl Updater {
                                 &this.inner.profile,
                             )
                         };
+                        let offered = s.offer["id"].clone();
                         s.offer = s
                             .rows
                             .iter()
                             .find(|v| v["action"] == "Update" && v["id"] != s.dismissed)
                             .cloned()
                             .unwrap_or(Value::Null);
+                        if s.offer["id"] != offered {
+                            Self::clear_install_message(&mut s);
+                        }
                         if !quiet {
                             s.status = if s.rows.is_empty() {
                                 if channel == "alpha" {
@@ -1072,11 +1129,15 @@ impl Updater {
             }
             s.armed = Value::Null;
             if busy {
-                s.status = "Stop compression before installing an update.".into();
+                Self::stop_install(
+                    &mut s,
+                    "Stop compression before installing an update.",
+                    false,
+                );
                 return Ok(());
             }
             if !cfg!(windows) {
-                s.status = "Automatic installation is available for Windows builds. Open the release page for other systems.".into();
+                Self::stop_install(&mut s, "Automatic installation is available for Windows builds. Open the release page for other systems.", false);
                 return Ok(());
             }
             s.download = json!({"active":true,"percent":0,"status":"Preparing download"});
@@ -1085,7 +1146,7 @@ impl Updater {
         self.inner.cancel.store(false, Ordering::Relaxed);
         let this = self.clone();
         let id = id.to_owned();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let result = if let Some(path) = cached {
                 Ok(path)
             } else {
@@ -1110,12 +1171,10 @@ impl Updater {
                     s.ready = Some(path);
                     s.download["status"] = json!("Preparing installer");
                 }
-                Err(error) => {
-                    s.status = error;
-                    s.download["active"] = json!(false);
-                }
+                Err(error) => Self::stop_install(&mut s, error, true),
             }
         });
+        *self.inner.worker.lock().unwrap() = Some(worker);
         Ok(())
     }
     pub fn poll_ready_install(&self) -> Option<PathBuf> {
@@ -1123,8 +1182,7 @@ impl Updater {
     }
     pub fn defer_install(&self) {
         let mut s = self.inner.state.lock().unwrap();
-        s.download["active"] = json!(false);
-        s.status="Compression started during the download. The installer is saved. Stop compression and press the install action again.".into();
+        Self::stop_install(&mut s, "Compression started during the download. The installer is saved. Stop compression and press the install action again.", true);
     }
     pub fn launch_ready_install(&self, path: &Path) -> Result<bool, String> {
         let result = if self.inner.closed.load(Ordering::Relaxed)
@@ -1135,12 +1193,12 @@ impl Updater {
             launch_installer(path, &self.inner.folder.join("updates"))
         };
         let mut s = self.inner.state.lock().unwrap();
-        s.download["active"] = json!(false);
-        s.status = match &result {
-            Ok(true) => "Installer started. Restarting the app.".into(),
-            Ok(false) => "The installer did not start. The current app remains open.".into(),
-            Err(e) => e.clone(),
+        let message = match &result {
+            Ok(true) => "Installer started. Restarting the app.",
+            Ok(false) => "The installer did not start. The current app remains open.",
+            Err(e) => e,
         };
+        Self::stop_install(&mut s, message, !matches!(result, Ok(true)));
         result
     }
     pub fn action(&self, method: &str, args: Value, busy: bool) -> Result<Value, String> {
@@ -1173,8 +1231,11 @@ impl Updater {
             "disarm_downgrade" => self.inner.state.lock().unwrap().armed = Value::Null,
             "dismiss_update" => {
                 let mut s = self.inner.state.lock().unwrap();
-                s.dismissed = s.offer["id"].clone();
+                if !s.offer.is_null() {
+                    s.dismissed = s.offer["id"].clone();
+                }
                 s.offer = Value::Null;
+                Self::clear_install_message(&mut s);
                 s.armed = Value::Null;
             }
             "install_update" => self.install(text(arg), busy)?,
@@ -1204,6 +1265,11 @@ impl Updater {
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Relaxed);
         self.inner.cancel.store(true, Ordering::Relaxed);
+        let worker = self.inner.worker.lock().unwrap().take();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while worker.as_ref().is_some_and(|w| !w.is_finished()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -1340,6 +1406,60 @@ mod tests {
                 "{location}"
             );
         }
+    }
+    #[test]
+    fn binary_downloads_have_no_total_deadline() {
+        let source = Source::new(profile(), "1.0.0".into());
+        let url = reqwest::Url::parse("https://github.com/file").unwrap();
+        let binary = source.get(&url, true).build().unwrap();
+        assert_eq!(binary.timeout(), None);
+        let listing = source.get(&url, false).build().unwrap();
+        assert_eq!(listing.timeout(), Some(&Duration::from_secs(30)));
+        assert!(DOWNLOAD_LIMIT >= Duration::from_secs(1800));
+    }
+    #[test]
+    fn slow_binary_download_outlasts_client_timeout() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK
+Content-Length: 6
+Connection: close
+
+",
+                )
+                .unwrap();
+            for byte in b"MZtest" {
+                thread::sleep(Duration::from_millis(400));
+                stream.write_all(&[*byte]).unwrap();
+            }
+        });
+        let mut source = Source::new(profile(), "1.0.0".into());
+        source.client = Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let url = reqwest::Url::parse(&format!("http://{address}/file")).unwrap();
+        let response = source.get(&url, true).send().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("download.part");
+        copy_download(
+            response,
+            &path,
+            Some(6),
+            100,
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"MZtest");
+        server.join().unwrap();
     }
     #[test]
     fn stream_download_requires_exact_nonempty_size_and_removes_partial() {
@@ -1656,6 +1776,67 @@ mod tests {
         assert!(path.is_file());
     }
     #[test]
+    fn startup_removes_stale_update_files_and_keeps_newest_log() {
+        let folder = tempfile::tempdir().unwrap();
+        let updates = folder.path().join("updates");
+        fs::create_dir_all(&updates).unwrap();
+        let hour = SystemTime::now() - Duration::from_secs(3600);
+        let write = |name: &str, modified: SystemTime| {
+            let path = updates.join(name);
+            fs::write(&path, b"MZ").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        let stale = [
+            "release-1a-Setup.exe",
+            ".alpha-2b-Setup.exe.part",
+            ".alpha-2b-Setup.exe.zip",
+            "update-old.log",
+        ];
+        for name in stale {
+            write(name, hour);
+        }
+        write("update-newest.log", hour + Duration::from_secs(60));
+        write(".release-3c-Setup.exe.part", SystemTime::now());
+        write("release-4d-Setup.exe", SystemTime::now());
+        write("notes.txt", hour);
+        let _updater = Updater::new(profile(), folder.path().to_owned(), "1.0.0".into());
+        let mut left: Vec<_> = fs::read_dir(&updates)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".release-3c-Setup.exe.part",
+                "notes.txt",
+                "release-4d-Setup.exe",
+                "update-newest.log"
+            ]
+        );
+    }
+    #[test]
+    fn close_waits_for_download_cleanup() {
+        let folder = tempfile::tempdir().unwrap();
+        let updater = Updater::new(profile(), folder.path().to_owned(), "1.0.0".into());
+        let marker = folder.path().join("cleaned");
+        let (inner, path) = (updater.inner.clone(), marker.clone());
+        *updater.inner.worker.lock().unwrap() = Some(thread::spawn(move || {
+            while !inner.cancel.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(300));
+            fs::write(path, b"").unwrap();
+        }));
+        updater.close();
+        assert!(marker.is_file());
+    }
+    #[test]
     fn installer_path_requires_validated_file_in_updates_folder() {
         let folder = tempfile::tempdir().unwrap();
         let updates = folder.path().join("updates");
@@ -1705,6 +1886,58 @@ mod tests {
             .is_err());
         assert_eq!(updater.snapshot()["download"]["active"], false);
         assert!(!text(&updater.snapshot()["status"]).is_empty());
+    }
+    #[test]
+    fn main_window_download_status_reports_why_an_install_stopped() {
+        let folder = tempfile::tempdir().unwrap();
+        let updater = Updater::new(profile(), folder.path().to_owned(), "1.0.0".into());
+        let rows = release_rows(&json!([release("1.1.0", 1)]), "stable", "1.0.0", &profile());
+        {
+            let mut state = updater.inner.state.lock().unwrap();
+            state.offer = rows[0].clone();
+            state.rows = rows;
+        }
+        updater
+            .action("install_update", json!(["release:1"]), true)
+            .unwrap();
+        let download = updater.snapshot()["download"].clone();
+        assert!(text(&download["status"]).contains("Stop compression"));
+        assert_ne!(download["failed"], true);
+
+        updater.inner.state.lock().unwrap().download =
+            json!({"active":true,"percent":25,"status":"Downloading update: 15.4 MB"});
+        let error = updater
+            .launch_ready_install(&folder.path().join("missing-Setup.exe"))
+            .unwrap_err();
+        let download = updater.snapshot()["download"].clone();
+        assert_eq!(
+            download,
+            json!({"active":false,"percent":0,"status":error,"failed":true})
+        );
+
+        updater.action("dismiss_update", json!([]), false).unwrap();
+        let download = updater.snapshot()["download"].clone();
+        assert_eq!(download["status"], "");
+        assert_ne!(download["failed"], true);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn failed_download_replaces_progress_with_the_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let updater = Updater::new(profile(), folder.path().to_owned(), "1.0.0".into());
+        let mut rows = release_rows(&json!([release("1.1.0", 1)]), "stable", "1.0.0", &profile());
+        rows[0]["asset"] = json!({});
+        updater.inner.state.lock().unwrap().rows = rows;
+        updater
+            .action("install_update", json!(["release:1"]), false)
+            .unwrap();
+        let worker = updater.inner.worker.lock().unwrap().take().unwrap();
+        worker.join().unwrap();
+        let state = updater.snapshot();
+        assert_eq!(state["download"]["active"], false);
+        assert_eq!(state["download"]["failed"], true);
+        assert!(!text(&state["status"]).is_empty());
+        assert_eq!(state["download"]["status"], state["status"]);
     }
     #[test]
     fn installer_signature_and_location_are_validated() {
