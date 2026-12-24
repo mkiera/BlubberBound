@@ -941,6 +941,15 @@ impl Updater {
             }
         });
     }
+    fn stop_install(state: &mut State, message: impl Into<String>, failed: bool) {
+        state.status = message.into();
+        state.download = json!({"active":false,"percent":0,"status":state.status,"failed":failed});
+    }
+    fn clear_install_message(state: &mut State) {
+        if state.download["active"] != true {
+            state.download = json!({"active":false,"percent":0,"status":""});
+        }
+    }
     fn save(&self, state: &mut State) {
         let result = (|| -> Result<(), String> {
             fs::create_dir_all(&self.inner.folder).map_err(|e| e.to_string())?;
@@ -997,6 +1006,7 @@ impl Updater {
             }
             if !quiet {
                 s.dismissed = Value::Null;
+                Self::clear_install_message(&mut s);
                 s.status = "Checking GitHub...".into();
             }
             s.armed = Value::Null;
@@ -1030,12 +1040,16 @@ impl Updater {
                                 &this.inner.profile,
                             )
                         };
+                        let offered = s.offer["id"].clone();
                         s.offer = s
                             .rows
                             .iter()
                             .find(|v| v["action"] == "Update" && v["id"] != s.dismissed)
                             .cloned()
                             .unwrap_or(Value::Null);
+                        if s.offer["id"] != offered {
+                            Self::clear_install_message(&mut s);
+                        }
                         if !quiet {
                             s.status = if s.rows.is_empty() {
                                 if channel == "alpha" {
@@ -1115,11 +1129,15 @@ impl Updater {
             }
             s.armed = Value::Null;
             if busy {
-                s.status = "Stop compression before installing an update.".into();
+                Self::stop_install(
+                    &mut s,
+                    "Stop compression before installing an update.",
+                    false,
+                );
                 return Ok(());
             }
             if !cfg!(windows) {
-                s.status = "Automatic installation is available for Windows builds. Open the release page for other systems.".into();
+                Self::stop_install(&mut s, "Automatic installation is available for Windows builds. Open the release page for other systems.", false);
                 return Ok(());
             }
             s.download = json!({"active":true,"percent":0,"status":"Preparing download"});
@@ -1153,10 +1171,7 @@ impl Updater {
                     s.ready = Some(path);
                     s.download["status"] = json!("Preparing installer");
                 }
-                Err(error) => {
-                    s.status = error;
-                    s.download["active"] = json!(false);
-                }
+                Err(error) => Self::stop_install(&mut s, error, true),
             }
         });
         *self.inner.worker.lock().unwrap() = Some(worker);
@@ -1167,8 +1182,7 @@ impl Updater {
     }
     pub fn defer_install(&self) {
         let mut s = self.inner.state.lock().unwrap();
-        s.download["active"] = json!(false);
-        s.status="Compression started during the download. The installer is saved. Stop compression and press the install action again.".into();
+        Self::stop_install(&mut s, "Compression started during the download. The installer is saved. Stop compression and press the install action again.", true);
     }
     pub fn launch_ready_install(&self, path: &Path) -> Result<bool, String> {
         let result = if self.inner.closed.load(Ordering::Relaxed)
@@ -1179,12 +1193,12 @@ impl Updater {
             launch_installer(path, &self.inner.folder.join("updates"))
         };
         let mut s = self.inner.state.lock().unwrap();
-        s.download["active"] = json!(false);
-        s.status = match &result {
-            Ok(true) => "Installer started. Restarting the app.".into(),
-            Ok(false) => "The installer did not start. The current app remains open.".into(),
-            Err(e) => e.clone(),
+        let message = match &result {
+            Ok(true) => "Installer started. Restarting the app.",
+            Ok(false) => "The installer did not start. The current app remains open.",
+            Err(e) => e,
         };
+        Self::stop_install(&mut s, message, !matches!(result, Ok(true)));
         result
     }
     pub fn action(&self, method: &str, args: Value, busy: bool) -> Result<Value, String> {
@@ -1217,8 +1231,11 @@ impl Updater {
             "disarm_downgrade" => self.inner.state.lock().unwrap().armed = Value::Null,
             "dismiss_update" => {
                 let mut s = self.inner.state.lock().unwrap();
-                s.dismissed = s.offer["id"].clone();
+                if !s.offer.is_null() {
+                    s.dismissed = s.offer["id"].clone();
+                }
                 s.offer = Value::Null;
+                Self::clear_install_message(&mut s);
                 s.armed = Value::Null;
             }
             "install_update" => self.install(text(arg), busy)?,
@@ -1869,6 +1886,58 @@ Connection: close
             .is_err());
         assert_eq!(updater.snapshot()["download"]["active"], false);
         assert!(!text(&updater.snapshot()["status"]).is_empty());
+    }
+    #[test]
+    fn main_window_download_status_reports_why_an_install_stopped() {
+        let folder = tempfile::tempdir().unwrap();
+        let updater = Updater::new(profile(), folder.path().to_owned(), "1.0.0".into());
+        let rows = release_rows(&json!([release("1.1.0", 1)]), "stable", "1.0.0", &profile());
+        {
+            let mut state = updater.inner.state.lock().unwrap();
+            state.offer = rows[0].clone();
+            state.rows = rows;
+        }
+        updater
+            .action("install_update", json!(["release:1"]), true)
+            .unwrap();
+        let download = updater.snapshot()["download"].clone();
+        assert!(text(&download["status"]).contains("Stop compression"));
+        assert_ne!(download["failed"], true);
+
+        updater.inner.state.lock().unwrap().download =
+            json!({"active":true,"percent":25,"status":"Downloading update: 15.4 MB"});
+        let error = updater
+            .launch_ready_install(&folder.path().join("missing-Setup.exe"))
+            .unwrap_err();
+        let download = updater.snapshot()["download"].clone();
+        assert_eq!(
+            download,
+            json!({"active":false,"percent":0,"status":error,"failed":true})
+        );
+
+        updater.action("dismiss_update", json!([]), false).unwrap();
+        let download = updater.snapshot()["download"].clone();
+        assert_eq!(download["status"], "");
+        assert_ne!(download["failed"], true);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn failed_download_replaces_progress_with_the_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let updater = Updater::new(profile(), folder.path().to_owned(), "1.0.0".into());
+        let mut rows = release_rows(&json!([release("1.1.0", 1)]), "stable", "1.0.0", &profile());
+        rows[0]["asset"] = json!({});
+        updater.inner.state.lock().unwrap().rows = rows;
+        updater
+            .action("install_update", json!(["release:1"]), false)
+            .unwrap();
+        let worker = updater.inner.worker.lock().unwrap().take().unwrap();
+        worker.join().unwrap();
+        let state = updater.snapshot();
+        assert_eq!(state["download"]["active"], false);
+        assert_eq!(state["download"]["failed"], true);
+        assert!(!text(&state["status"]).is_empty());
+        assert_eq!(state["download"]["status"], state["status"]);
     }
     #[test]
     fn installer_signature_and_location_are_validated() {

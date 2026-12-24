@@ -482,11 +482,13 @@ if (typeof document !== 'undefined' && document.getElementById('jobs')) {
         if (identity.version) $('version').textContent = `${identity.version}${identity.branch && identity.commit ? `, ${identity.commit.slice(0, 7)}` : ''}`;
         const downloading = Boolean(updates.download?.active);
         const offer = updates.offer;
-        $('update-banner').hidden = !offer && !downloading;
-        $('update-title').textContent = offer ? `${productName} ${offer.version} is available.` : 'Downloading update';
+        const failed = Boolean(updates.download?.failed);
+        $('update-banner').hidden = !offer && !downloading && !failed;
+        $('update-title').textContent = offer ? `${productName} ${offer.version} is available.` : failed ? 'The update was not installed.' : 'Downloading update';
         $('update-status').textContent = updates.download?.status || '';
         $('update-progress').hidden = !downloading;
         $('update-progress').value = updates.download?.percent || 0;
+        $('install-offer').hidden = !offer && failed;
         $('install-offer').disabled = !offer || downloading || busy > 0;
         $('dismiss-offer').disabled = downloading || busy > 0;
         const notes = updates.whats_new;

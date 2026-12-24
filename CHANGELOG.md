@@ -4,6 +4,8 @@ Release headings use the complete version without a leading `v`. Tagged sections
 
 ## Unreleased
 
+- Show in the main window why an update was not installed, such as a failed download or a running compression. The message was shown only in the Updates window.
+
 ## 1.1.2-beta.2 - 2026-12-24
 
 - Fix Auto quality always keeping the original for WMV and FLV videos, for clips trimmed without re-encoding, for TIFF images and for PNG images with transparent areas.
