@@ -4,6 +4,8 @@ Release headings use the complete version without a leading `v`. Tagged sections
 
 ## Unreleased
 
+## 1.2.0-beta.1 - 2026-12-25
+
 - Rename the application from BlubberBound to VacuumSeal. The window, program file, shortcuts and installer use the new name.
 - Update installed copies of BlubberBound in place. The queue, settings, update channel and installation folder are kept, and the Start menu, desktop and pinned taskbar shortcuts open VacuumSeal.
 
