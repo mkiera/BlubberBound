@@ -151,6 +151,10 @@ fn temp_name(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
         .is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
+// Versions up to 1.1.2 used the .blubberbound- prefix.
+fn encode_temp_name(name: &str) -> bool {
+    temp_name(name, ".vacuumseal-") || temp_name(name, ".blubberbound-")
+}
 fn real_dir(path: &Path) -> Option<fs::Metadata> {
     fs::symlink_metadata(path)
         .ok()
@@ -166,7 +170,7 @@ fn app_temp_folder(path: &Path, replace: bool) -> Option<std::time::SystemTime> 
         let modified = if meta.is_file() && (replace || name.starts_with("output.")) {
             staged += usize::from(replace);
             meta.modified().ok()?
-        } else if replace && temp_name(&name, ".blubberbound-") {
+        } else if replace && encode_temp_name(&name) {
             app_temp_folder(&entry.path(), false)?
         } else {
             return None;
@@ -198,7 +202,7 @@ fn remove_stale_temp_folders(folders: Vec<PathBuf>, age: Duration) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let replace = temp_name(&name, ".compress-replace-");
-            if !replace && !temp_name(&name, ".blubberbound-") {
+            if !replace && !encode_temp_name(&name) {
                 continue;
             }
             let stale = app_temp_folder(&entry.path(), replace)
@@ -1122,7 +1126,7 @@ mod tests {
         }
         let encode = temp_folder(
             &sources,
-            ".blubberbound-a1B2c3",
+            ".vacuumseal-a1B2c3",
             &["output.mp4", "output.best"],
         );
         let replace = temp_folder(
@@ -1132,17 +1136,17 @@ mod tests {
         );
         temp_folder(
             &replace,
-            ".blubberbound-Qq1Ww2",
+            ".vacuumseal-Qq1Ww2",
             &["output.mp4", "output.ssim-stats"],
         );
         let chosen_encode = temp_folder(&chosen, ".blubberbound-x7x7x7", &[]);
         let keep = [
-            temp_folder(&other, ".blubberbound-o0o0o0", &["output.mp4"]),
-            temp_folder(&sources, ".blubberbound-long123", &["output.mp4"]),
-            temp_folder(&sources, ".blubberbound-b1b1b1", &["holiday.mp4"]),
+            temp_folder(&other, ".vacuumseal-o0o0o0", &["output.mp4"]),
+            temp_folder(&sources, ".vacuumseal-long123", &["output.mp4"]),
+            temp_folder(&sources, ".vacuumseal-b1b1b1", &["holiday.mp4"]),
             temp_folder(
                 &sources,
-                ".blubberbound-c1c1c1",
+                ".vacuumseal-c1c1c1",
                 &["output.mp4", "nested/output.mp4"],
             ),
             temp_folder(
@@ -1152,11 +1156,11 @@ mod tests {
             ),
             temp_folder(&outputs, ".compress-backup-e1e1e1", &["output.mp4"]),
         ];
-        fs::write(sources.join(".blubberbound-f1f1f1"), b"user file").unwrap();
+        fs::write(sources.join(".vacuumseal-f1f1f1"), b"user file").unwrap();
         for path in [&encode, &replace, &chosen_encode].into_iter().chain(&keep) {
             age(path);
         }
-        let fresh = temp_folder(&sources, ".blubberbound-g1g1g1", &["output.mp4"]);
+        let fresh = temp_folder(&sources, ".vacuumseal-g1g1g1", &["output.mp4"]);
         let path = dir.path().join("state.json");
         fs::write(
             &path,
@@ -1183,7 +1187,7 @@ mod tests {
         for path in keep.iter().chain([&fresh]) {
             assert!(path.exists(), "{path:?} was removed");
         }
-        assert!(sources.join(".blubberbound-f1f1f1").is_file());
+        assert!(sources.join(".vacuumseal-f1f1f1").is_file());
         owner.close();
     }
     #[test]

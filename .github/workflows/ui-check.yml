@@ -27,8 +27,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      BLUBBERBOUND_FFMPEG: ${{ github.workspace }}\tools\ffmpeg.exe
-      BLUBBERBOUND_FFPROBE: ${{ github.workspace }}\tools\ffprobe.exe
+      VACUUMSEAL_FFMPEG: ${{ github.workspace }}\tools\ffmpeg.exe
+      VACUUMSEAL_FFPROBE: ${{ github.workspace }}\tools\ffprobe.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +65,7 @@ jobs:
         run: |
           $filter = '${{ github.event.inputs.filter }}'
           if (-not $filter) { $filter = '*' }
-          ./tests/ui-checks/Invoke-UiChecks.ps1 -AppPath src-tauri/target/release/blubberbound.exe -OutDir ui-results -Filter $filter
+          ./tests/ui-checks/Invoke-UiChecks.ps1 -AppPath src-tauri/target/release/vacuumseal.exe -OutDir ui-results -Filter $filter
 
       - name: Upload screenshots and logs
         if: always()

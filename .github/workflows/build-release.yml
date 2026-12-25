@@ -46,9 +46,10 @@ jobs:
         run: ./build-package.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: BlubberBound-Release
+          name: VacuumSeal-Release
           path: |
             dist_installer/${{ steps.identity.outputs.installer }}
+            dist_installer/${{ steps.identity.outputs.previous_installer }}
             release-notes.md
             build_info.json
           if-no-files-found: error
@@ -61,5 +62,7 @@ jobs:
           body_path: release-notes.md
           draft: false
           prerelease: ${{ steps.identity.outputs.prerelease == 'true' }}
-          files: dist_installer/${{ steps.identity.outputs.installer }}
+          files: |
+            dist_installer/${{ steps.identity.outputs.installer }}
+            dist_installer/${{ steps.identity.outputs.previous_installer }}
           fail_on_unmatched_files: true

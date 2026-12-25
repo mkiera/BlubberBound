@@ -58,7 +58,7 @@ fn command(tool: &Path) -> Command {
     cmd
 }
 fn tool(name: &str) -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os(format!("BLUBBERBOUND_{}", name.to_uppercase()))
+    if let Some(path) = std::env::var_os(format!("VACUUMSEAL_{}", name.to_uppercase()))
         .map(PathBuf::from)
         .filter(|p| p.is_file())
     {
@@ -2156,7 +2156,7 @@ fn export(
         return Err("The destination extension does not match the selected format.".into());
     }
     let temp = tempfile::Builder::new()
-        .prefix(".blubberbound-")
+        .prefix(".vacuumseal-")
         .tempdir_in(parent)
         .map_err(|e| e.to_string())?;
     let output = temp.path().join(format!("output.{extension}"));
@@ -2805,9 +2805,9 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "Requires a local benchmark video in BLUBBERBOUND_BENCH_SOURCE"]
+    #[ignore = "Requires a local benchmark video in VACUUMSEAL_BENCH_SOURCE"]
     fn auto_real_video_benchmark() {
-        let source = PathBuf::from(std::env::var_os("BLUBBERBOUND_BENCH_SOURCE").unwrap());
+        let source = PathBuf::from(std::env::var_os("VACUUMSEAL_BENCH_SOURCE").unwrap());
         let temp = tempfile::tempdir().unwrap();
         let started = Instant::now();
         let previous = Mutex::new(String::new());
@@ -3454,7 +3454,7 @@ mod tests {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with(".blubberbound-")));
+            .starts_with(".vacuumseal-")));
     }
     #[test]
     fn image_metadata_roundtrip() {

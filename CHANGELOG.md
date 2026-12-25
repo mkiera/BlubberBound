@@ -4,6 +4,9 @@ Release headings use the complete version without a leading `v`. Tagged sections
 
 ## Unreleased
 
+- Rename the application from BlubberBound to VacuumSeal. The window, program file, shortcuts and installer use the new name.
+- Update installed copies of BlubberBound in place. The queue, settings, update channel and installation folder are kept, and the Start menu, desktop and pinned taskbar shortcuts open VacuumSeal.
+
 ## 1.1.2 - 2026-12-24
 
 - Fix Auto quality always keeping the original for WMV and FLV videos, for clips trimmed without re-encoding, for TIFF images and for PNG images with transparent areas.

@@ -26,7 +26,7 @@ $identity = Get-Content build_info.json -Raw | ConvertFrom-Json
 $profile = Get-Content app_profile.json -Raw | ConvertFrom-Json
 $numeric = & node --input-type=module -e "import {numericVersion} from './scripts/versioning.mjs'; import fs from 'node:fs'; console.log(numericVersion(JSON.parse(fs.readFileSync('build_info.json')).version));"
 if ($LASTEXITCODE -ne 0) { throw 'Numeric version generation failed.' }
-$executableInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $PSScriptRoot 'src-tauri\target\release\blubberbound.exe'))
+$executableInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $PSScriptRoot 'src-tauri\target\release\vacuumseal.exe'))
 if ($executableInfo.ProductVersion.Trim() -ne $identity.version -or $executableInfo.FileVersion.Trim() -ne $identity.version) {
     throw 'The executable version does not match its build identity.'
 }
@@ -49,9 +49,11 @@ if (-not $iscc) { throw 'Install Inno Setup 6 before packaging.' }
 $installerStem = [IO.Path]::GetFileNameWithoutExtension($profile.installer_asset)
 $repoUrl = "https://github.com/$($profile.owner)/$($profile.repository)"
 Write-Host 'Building the Windows installer...'
-& $iscc /Q "/DAppVersion=$($identity.version)" "/DVersionNumeric=$numeric" "/DAppName=$($profile.display_name)" "/DPackageId={$($profile.package_id)" "/DExecutable=$($profile.executable)" "/DPayloadRoot=$payload" "/DInstallerName=$installerStem" "/DStorageId=$($profile.storage_id)" "/DPublisher=$($profile.owner)" "/DRepositoryUrl=$repoUrl" installer.iss
+& $iscc /Q "/DAppVersion=$($identity.version)" "/DVersionNumeric=$numeric" "/DAppName=$($profile.display_name)" "/DPackageId={$($profile.package_id)" "/DExecutable=$($profile.executable)" "/DPayloadRoot=$payload" "/DInstallerName=$installerStem" "/DPreviousName=$($profile.previous_name)" "/DPublisher=$($profile.owner)" "/DRepositoryUrl=$repoUrl" installer.iss
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 $installerInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $PSScriptRoot "dist_installer\$($profile.installer_asset)"))
 if ($installerInfo.ProductVersion.Trim() -ne $identity.version -or $installerInfo.FileVersion.Trim() -ne $numeric) {
     throw 'The installer version does not match its build identity.'
 }
+# Installed copies from before the rename download the installer by its previous name.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "dist_installer\$($profile.installer_asset)") -Destination (Join-Path $PSScriptRoot "dist_installer\$($profile.previous_name)-Setup.exe") -Force

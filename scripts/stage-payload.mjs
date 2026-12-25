@@ -9,7 +9,7 @@ if (!destination) throw new Error('A payload directory is required.');
 const profile = JSON.parse(readFileSync(join(root, 'app_profile.json'), 'utf8'));
 const identity = JSON.parse(readFileSync(join(root, 'build_info.json'), 'utf8'));
 mkdirSync(destination, { recursive: true });
-cpSync(join(root, 'src-tauri/target/release/blubberbound.exe'), join(destination, profile.executable));
+cpSync(join(root, 'src-tauri/target/release/vacuumseal.exe'), join(destination, profile.executable));
 for (const file of ['app_profile.json', 'build_info.json', 'LICENSE', 'THIRD_PARTY_NOTICES.md']) cpSync(join(root, file), join(destination, file));
 writeFileSync(join(destination, 'version.txt'), identity.version + '\n');
 mkdirSync(join(destination, 'tools'), { recursive: true });

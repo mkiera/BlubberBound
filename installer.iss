@@ -5,31 +5,31 @@
   #define VersionNumeric AppVersion
 #endif
 #ifndef AppName
-  #define AppName "BlubberBound"
+  #define AppName "VacuumSeal"
+#endif
+#ifndef PreviousName
+  #define PreviousName "BlubberBound"
 #endif
 #ifndef PackageId
   #define PackageId "{{596690BB-D4AC-4C45-A35A-5C39B158156C}"
 #endif
 #ifndef Executable
-  #define Executable "BlubberBound.exe"
+  #define Executable "VacuumSeal.exe"
 #endif
 #ifndef PayloadDirectory
-  #define PayloadDirectory "BlubberBound"
+  #define PayloadDirectory "VacuumSeal"
 #endif
 #ifndef PayloadRoot
   #define PayloadRoot "dist\" + PayloadDirectory
 #endif
 #ifndef InstallerName
-  #define InstallerName "BlubberBound-Setup"
-#endif
-#ifndef StorageId
-  #define StorageId "BlubberBound"
+  #define InstallerName "VacuumSeal-Setup"
 #endif
 #ifndef Publisher
   #define Publisher "mkiera"
 #endif
 #ifndef RepositoryUrl
-  #define RepositoryUrl "https://github.com/mkiera/BlubberBound"
+  #define RepositoryUrl "https://github.com/mkiera/VacuumSeal"
 #endif
 
 [Setup]
@@ -39,7 +39,7 @@ AppVersion={#AppVersion}
 VersionInfoVersion={#VersionNumeric}
 AppPublisher={#Publisher}
 AppPublisherURL={#RepositoryUrl}
-DefaultDirName={localappdata}\Programs\{#StorageId}
+DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -55,6 +55,7 @@ DisableProgramGroupPage=yes
 CloseApplications=yes
 RestartApplications=no
 UsePreviousAppDir=yes
+UsePreviousGroup=no
 UsePreviousTasks=yes
 
 [Tasks]
@@ -71,6 +72,7 @@ Name: "{group}\{#AppName}"; Filename: "{app}\app\{#Executable}"; WorkingDir: "{a
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\app\{#Executable}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#PreviousName}.exe"; ValueType: none; Flags: deletekey
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#Executable}"; ValueType: string; ValueData: "{app}\app\{#Executable}"; Flags: uninsdeletekey
 
 [Run]
@@ -95,6 +97,63 @@ begin
     end else
       Result := 'An earlier installation left app.old beside the application. Keep a copy of that folder and remove it before retrying.';
   end;
+end;
+
+// [Files] no longer names the previous executable, so Setup would not close it.
+procedure RegisterExtraCloseApplicationsResources();
+var
+  Previous: String;
+begin
+  Previous := ExpandConstant('{app}\app\{#PreviousName}.exe');
+  if FileExists(Previous) then
+  #if Ver >= 0x07000000
+    RegisterExtraCloseApplicationsResource(Previous);
+  #else
+    RegisterExtraCloseApplicationsResource(False, Previous);
+  #endif
+end;
+
+procedure RetargetShortcuts(Folder: String);
+var
+  Found: TFindRec;
+  Shell, Link: Variant;
+begin
+  if not FindFirst(Folder + '\*.lnk', Found) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    repeat
+      try
+        Link := Shell.CreateShortcut(Folder + '\' + Found.Name);
+        if CompareText(Link.TargetPath, ExpandConstant('{app}\app\{#PreviousName}.exe')) = 0 then begin
+          Link.TargetPath := ExpandConstant('{app}\app\{#Executable}');
+          Link.WorkingDirectory := ExpandConstant('{app}');
+          Link.Save;
+          Log('Retargeted shortcut: ' + Found.Name);
+        end;
+      except
+        Log('Shortcut not updated: ' + Found.Name + ': ' + GetExceptionMessage);
+      end;
+    until not FindNext(Found);
+  except
+    Log('Shortcuts not updated: ' + GetExceptionMessage);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+procedure ReplacePreviousShortcuts();
+var
+  Group: String;
+begin
+  Group := ExpandConstant('{autoprograms}\{#PreviousName}');
+  DeleteFile(Group + '\{#PreviousName}.lnk');
+  RemoveDir(Group);
+  DeleteFile(ExpandConstant('{group}\{#PreviousName}.lnk'));
+  if WizardIsTaskSelected('desktopicon') then
+    DeleteFile(ExpandConstant('{autodesktop}\{#PreviousName}.lnk'));
+  RetargetShortcuts(ExpandConstant('{autodesktop}'));
+  RetargetShortcuts(ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'));
 end;
 
 function TryBackupPayload(): Boolean;
@@ -135,6 +194,7 @@ begin
       DelTree(SavedPayload, True, True, True);
       SavedPayload := '';
     end;
+    ReplacePreviousShortcuts();
   end;
 end;
 
