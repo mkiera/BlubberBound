@@ -113,10 +113,27 @@ fn redirect_target(
     let authenticated = authenticated && current.host_str() == next.host_str();
     Ok((next, authenticated))
 }
+// Releases up to 1.1.2 carry the installer only under the previous name.
+fn previous_asset(profile: &Value) -> String {
+    format!("{}-Setup.exe", text(&profile["previous_name"]))
+}
+fn release_asset<'a>(record: &'a Value, profile: &Value) -> Option<&'a Value> {
+    let valid = || {
+        record["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|asset| asset_valid(asset, profile))
+    };
+    valid()
+        .find(|asset| text(&asset["name"]).eq_ignore_ascii_case(text(&profile["installer_asset"])))
+        .or_else(|| valid().next())
+}
 fn asset_valid(asset: &Value, profile: &Value) -> bool {
     let name = text(&asset["name"]);
     safe_installer(name)
-        && name.eq_ignore_ascii_case(text(&profile["installer_asset"]))
+        && (name.eq_ignore_ascii_case(text(&profile["installer_asset"]))
+            || name.eq_ignore_ascii_case(&previous_asset(profile)))
         && safe_url(text(
             asset.get("browser_download_url").unwrap_or(&asset["url"]),
         ))
@@ -153,10 +170,7 @@ pub fn release_rows(records: &Value, channel: &str, running: &str, profile: &Val
         if channel != "prerelease" && prerelease {
             continue;
         }
-        let Some(asset) = record["assets"]
-            .as_array()
-            .and_then(|items| items.iter().find(|a| asset_valid(a, profile)))
-        else {
+        let Some(asset) = release_asset(record, profile) else {
             continue;
         };
         let action = match current.as_ref().map(|v| candidate.cmp(v)) {
@@ -265,7 +279,7 @@ fn hidden(command: &mut Command) {
     command.stdin(Stdio::null()).stderr(Stdio::null());
 }
 fn local_token() -> Option<String> {
-    let mut token = std::env::var("BLUBBERBOUND_GITHUB_TOKEN")
+    let mut token = std::env::var("VACUUMSEAL_GITHUB_TOKEN")
         .unwrap_or_default()
         .trim()
         .to_owned();
@@ -385,7 +399,7 @@ impl Source {
             self.token = local_token();
         }
         if auth && self.token.is_none() {
-            return Err("This repository is private. Sign in with GitHub CLI or set BLUBBERBOUND_GITHUB_TOKEN to an account with repository access.".into());
+            return Err("This repository is private. Sign in with GitHub CLI or set VACUUMSEAL_GITHUB_TOKEN to an account with repository access.".into());
         }
         for _ in 0..8 {
             let mut request = self.get(&url, binary);
@@ -1285,10 +1299,10 @@ mod tests {
         updater.snapshot()
     }
     fn profile() -> Value {
-        json!({"owner":"mkiera","repository":"BlubberBound","display_name":"BlubberBound","installer_asset":"BlubberBound-Setup.exe","alpha_artifact":"BlubberBound-Setup","alpha_workflow":"build-test.yml"})
+        json!({"owner":"mkiera","repository":"VacuumSeal","display_name":"VacuumSeal","previous_name":"BlubberBound","installer_asset":"VacuumSeal-Setup.exe","alpha_artifact":"VacuumSeal-Setup","alpha_workflow":"build-test.yml"})
     }
     fn release(v: &str, id: u64) -> Value {
-        json!({"id":id,"tag_name":format!("v{v}"),"body":"- Change.\r\n<!-- app-notes-end -->\nInstall","assets":[{"id":id,"name":"BlubberBound-Setup.exe","size":100,"browser_download_url":"https://github.com/file"}]})
+        json!({"id":id,"tag_name":format!("v{v}"),"body":"- Change.\r\n<!-- app-notes-end -->\nInstall","assets":[{"id":id,"name":"VacuumSeal-Setup.exe","size":100,"browser_download_url":"https://github.com/file"}]})
     }
     #[test]
     fn stable_and_beta_ordering() {
@@ -1337,18 +1351,18 @@ mod tests {
             assert!(!safe_url(url), "{url}");
         }
         for name in [
-            "../BlubberBound-Setup.exe",
-            "a\\BlubberBound-Setup.exe",
+            "../VacuumSeal-Setup.exe",
+            "a\\VacuumSeal-Setup.exe",
             ".hidden-Setup.exe",
             "bad name-Setup.exe",
-            "BlubberBound.exe",
+            "VacuumSeal.exe",
         ] {
             assert!(!safe_installer(name));
         }
         assert!(safe_url(
             "https://release-assets.githubusercontent.com/f?signature=value"
         ));
-        assert!(safe_installer("BlubberBound-Setup.exe"));
+        assert!(safe_installer("VacuumSeal-Setup.exe"));
     }
     #[test]
     fn redirects_strip_cross_host_credentials_without_restoring_them() {
@@ -1369,7 +1383,7 @@ mod tests {
     }
     #[test]
     fn alpha_install_accepts_github_artifact_storage_redirect_without_exposing_credentials() {
-        let initial = reqwest::Url::parse("https://nightly.link/mkiera/BlubberBound/actions/runs/34996500040/BlubberBound-Setup.zip").unwrap();
+        let initial = reqwest::Url::parse("https://nightly.link/mkiera/VacuumSeal/actions/runs/34996500040/VacuumSeal-Setup.zip").unwrap();
         let location = "https://productionresultssa4.blob.core.windows.net/actions-results/example?se=2026-09-15T00%3A00%3A00Z&sig=example";
         assert!(!safe_url(location));
         let (target, authenticated) = redirect_target(&initial, location, false).unwrap();
@@ -1387,7 +1401,7 @@ mod tests {
         ] {
             assert!(redirect_target(&initial, rejected, false).is_err(), "{rejected}");
         }
-        let unrelated = reqwest::Url::parse("https://github.com/mkiera/BlubberBound").unwrap();
+        let unrelated = reqwest::Url::parse("https://github.com/mkiera/VacuumSeal").unwrap();
         assert!(redirect_target(&unrelated, location, false).is_err());
     }
     #[test]
@@ -1543,6 +1557,24 @@ Connection: close
             r["assets"][0][key] = value;
             assert!(release_rows(&json!([r]), "stable", "0.9.0", &profile()).is_empty());
         }
+    }
+    #[test]
+    fn releases_before_the_rename_stay_installable_and_new_ones_use_the_new_installer() {
+        let asset = |id: u64, name: &str| json!({"id":id,"name":name,"size":100,"browser_download_url":"https://github.com/file"});
+        let mut renamed = release("1.2.0", 2);
+        renamed["assets"] = json!([asset(20, "BlubberBound-Setup.exe"), asset(21, "VacuumSeal-Setup.exe")]);
+        let mut old = release("1.1.2", 1);
+        old["assets"] = json!([asset(10, "BlubberBound-Setup.exe")]);
+        let records = json!([renamed, old]);
+        let ids = |profile: &Value| {
+            release_rows(&records, "stable", "1.1.2", profile)
+                .iter()
+                .map(|row| row["asset"]["id"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&profile()), [21, 10]);
+        let installed_before_rename = json!({"owner":"mkiera","repository":"BlubberBound","installer_asset":"BlubberBound-Setup.exe"});
+        assert_eq!(ids(&installed_before_rename), [20, 10]);
     }
     #[test]
     fn release_notes_cut_installation_and_beta_duplicates() {
@@ -2005,9 +2037,9 @@ Connection: close
         let archive = folder.path().join("input.zip");
         let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
         for name in [
-            "../BlubberBound-Setup.exe",
-            "folder/BlubberBound-Setup.exe",
-            "BlubberBound-Setup.exe",
+            "../VacuumSeal-Setup.exe",
+            "folder/VacuumSeal-Setup.exe",
+            "VacuumSeal-Setup.exe",
         ] {
             writer
                 .start_file(name, zip::write::SimpleFileOptions::default())
@@ -2019,7 +2051,7 @@ Connection: close
         extract_installer(
             &archive,
             &dest,
-            "BlubberBound-Setup.exe",
+            "VacuumSeal-Setup.exe",
             &AtomicBool::new(false),
             &|_| {},
         )
@@ -2033,7 +2065,7 @@ Connection: close
         let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
         writer
             .start_file(
-                "BlubberBound-Setup.exe",
+                "VacuumSeal-Setup.exe",
                 zip::write::SimpleFileOptions::default(),
             )
             .unwrap();
@@ -2042,7 +2074,7 @@ Connection: close
         assert!(extract_installer(
             &archive,
             &folder.path().join("out.part"),
-            "BlubberBound-Setup.exe",
+            "VacuumSeal-Setup.exe",
             &AtomicBool::new(true),
             &|_| {}
         )

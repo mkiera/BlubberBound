@@ -19,9 +19,9 @@ $results = foreach ($check in $checks) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $log = Join-Path $dir 'log.txt'
 
-    $env:BB_UI_APP = $AppPath
-    $env:BB_UI_OUT = $dir
-    $env:BB_UI_MODULE = Join-Path $PSScriptRoot 'Bb.psm1'
+    $env:VS_UI_APP = $AppPath
+    $env:VS_UI_OUT = $dir
+    $env:VS_UI_MODULE = Join-Path $PSScriptRoot 'Vs.psm1'
 
     Write-Host "::group::$($check.BaseName)"
     $start = Get-Date
@@ -30,12 +30,12 @@ $results = foreach ($check in $checks) {
     $seconds = [int]((Get-Date) - $start).TotalSeconds
 
     if ($code -ne 0) {
-        Import-Module $env:BB_UI_MODULE -Force
-        try { Save-BbDesktopScreenshot -Name 'on-failure' | Out-Null } catch { Write-Host "no failure screenshot: $_" }
+        Import-Module $env:VS_UI_MODULE -Force
+        try { Save-VsDesktopScreenshot -Name 'on-failure' | Out-Null } catch { Write-Host "no failure screenshot: $_" }
     }
 
     # A check that throws leaves the app open, and the single-instance lock would then hand the next launch to it.
-    Get-Process blubberbound, msedgewebview2, ffmpeg, ffprobe -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process vacuumseal, msedgewebview2, ffmpeg, ffprobe -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
     Write-Host '::endgroup::'
 

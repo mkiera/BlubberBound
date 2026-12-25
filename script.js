@@ -80,7 +80,7 @@ if (typeof module !== 'undefined') module.exports = {formatBytes, completionLabe
 
 if (typeof document !== 'undefined' && new URLSearchParams(window.location.search).get('demo') === '1' && !window.desktop) {
     const previewUpdates = {
-        branding: {display_name: 'BlubberBound'},
+        branding: {display_name: 'VacuumSeal'},
         identity: {version: '1.0.0', commit: '', branch: ''}, channel: 'stable', automatic: true,
         checked_at: Date.now() / 1000, checking: false, status: 'Demo preview. No files are downloaded or installed.',
         rows: [

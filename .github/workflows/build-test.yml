@@ -39,11 +39,19 @@ jobs:
           $profile = Get-Content app_profile.json -Raw | ConvertFrom-Json
           "artifact=$($profile.alpha_artifact)" >> $env:GITHUB_OUTPUT
           "installer=$($profile.installer_asset)" >> $env:GITHUB_OUTPUT
+          "previous=$($profile.previous_name)-Setup" >> $env:GITHUB_OUTPUT
       - name: Test and package
         run: ./build-package.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.profile.outputs.artifact }}
           path: dist_installer/${{ steps.profile.outputs.installer }}
+          if-no-files-found: error
+          retention-days: 30
+      # Installed copies from before the rename download the artifact by its previous name.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.profile.outputs.previous }}
+          path: dist_installer/${{ steps.profile.outputs.previous }}.exe
           if-no-files-found: error
           retention-days: 30

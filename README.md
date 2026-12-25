@@ -1,9 +1,9 @@
-# 🦭 BlubberBound
+# 🦭 VacuumSeal
 
 A video, audio, and image compressor built with Rust and Tauri.
 
 <p align="center">
-  <img src="icon.png" width="128" alt="BlubberBound"/>
+  <img src="icon.png" width="128" alt="VacuumSeal"/>
 </p>
 
 ## Features
@@ -16,12 +16,12 @@ A video, audio, and image compressor built with Rust and Tauri.
 
 ## Download
 
-Get stable and prerelease installers from the [Releases](https://github.com/mkiera/BlubberBound/releases) page.
-Development builds are available from [Build Test](https://github.com/mkiera/BlubberBound/actions/workflows/build-test.yml?query=branch%3Abeta).
+Get stable and prerelease installers from the [Releases](https://github.com/mkiera/VacuumSeal/releases) page.
+Development builds are available from [Build Test](https://github.com/mkiera/VacuumSeal/actions/workflows/build-test.yml?query=branch%3Abeta).
 
 ## License
 
-BlubberBound is licensed under the [GNU General Public License v3.0](LICENSE).
+VacuumSeal is licensed under the [GNU General Public License v3.0](LICENSE).
 
 You may use, modify, and redistribute it. Distributed modified versions must
 remain under the GPL with their source available.

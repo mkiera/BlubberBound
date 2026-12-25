@@ -197,7 +197,7 @@ fn dispatch(app: &tauri::AppHandle, method: &str, args: Value) -> Result<Value, 
                     "Updates - {}",
                     state.profile["display_name"]
                         .as_str()
-                        .unwrap_or("BlubberBound")
+                        .unwrap_or("VacuumSeal")
                 ),
                 740.0,
                 700.0,
@@ -222,7 +222,7 @@ fn dispatch(app: &tauri::AppHandle, method: &str, args: Value) -> Result<Value, 
                     "What's new - {}",
                     state.profile["display_name"]
                         .as_str()
-                        .unwrap_or("BlubberBound")
+                        .unwrap_or("VacuumSeal")
                 ),
                 640.0,
                 560.0,
@@ -315,7 +315,7 @@ fn startup_lock(path: &Path, wait: Duration) -> Result<Option<std::fs::File>, ()
 fn main() {
     let profile: Value =
         serde_json::from_str(include_str!("../../app_profile.json")).expect("Invalid app profile");
-    let version = option_env!("BLUBBERBOUND_BUILD_VERSION")
+    let version = option_env!("VACUUMSEAL_BUILD_VERSION")
         .unwrap_or(include_str!("../../version.txt").trim())
         .to_string();
     let (files, state_override) = launch_args(
@@ -362,9 +362,9 @@ fn main() {
             // Programs started from here inherit the working directory, and one inside {app}\app blocks the installer's rename.
             let _=std::env::set_current_dir(&directory);
             let updater=updates::Updater::new(profile.clone(),directory,version.clone());
-            if let Some(identity)=option_env!("BLUBBERBOUND_BUILD_IDENTITY_JSON").and_then(|value|serde_json::from_str(value).ok()){updater.set_identity(identity);}
+            if let Some(identity)=option_env!("VACUUMSEAL_BUILD_IDENTITY_JSON").and_then(|value|serde_json::from_str(value).ok()){updater.set_identity(identity);}
             updater.start();
-            if let Some(window)=app.get_webview_window("main"){window.set_title(profile["display_name"].as_str().unwrap_or("BlubberBound"))?;}
+            if let Some(window)=app.get_webview_window("main"){window.set_title(profile["display_name"].as_str().unwrap_or("VacuumSeal"))?;}
             app.manage(Desktop{queue,updater,profile,version});
             let handle=app.handle().clone();std::thread::spawn(move||loop{
                 std::thread::sleep(Duration::from_millis(500));let state=handle.state::<Desktop>();
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn startup_lock_holds_later_launches_until_released() {
-        let path = std::env::temp_dir().join(format!("blubberbound-lock-test-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("vacuumseal-lock-test-{}", std::process::id()));
         let first = startup_lock(&path, Duration::ZERO).unwrap().unwrap();
         assert!(startup_lock(&path, Duration::from_millis(200)).is_err());
         let waiting = {
@@ -422,7 +422,7 @@ mod tests {
         drop(first);
         assert!(waiting.join().unwrap());
         let _ = std::fs::remove_file(path);
-        let unopenable = std::env::temp_dir().join("blubberbound-missing-folder").join("startup.lock");
+        let unopenable = std::env::temp_dir().join("vacuumseal-missing-folder").join("startup.lock");
         assert!(matches!(startup_lock(&unopenable, Duration::ZERO), Ok(None)));
     }
 }

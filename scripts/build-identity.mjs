@@ -36,7 +36,8 @@ export function stampIdentity(args = {}, root = projectRoot, environment = proce
     version = validateReleaseTag(args.tag).version;
     if (args['validate-placement']) validateTagPlacement(args.tag, profile, readGit);
     const body = extractChangelog(readFileSync(resolve(root, 'CHANGELOG.md'), 'utf8'), version);
-    const installation = `\n\n<!-- app-notes-end -->\n### Installation\nRun ${profile.installer_asset} to install for your Windows account. FFmpeg and FFprobe are included. Microsoft Edge WebView2 Runtime is required.\n\n### Already have it?\nRun the installer over your existing installation. Your folder, shortcuts, queue, and settings are kept.\n\n### Uninstalling\nUninstall through Windows Settings. Files you compressed and your saved queue and settings remain on disk.\n`;
+    const previousNote = profile.previous_name ? ` ${profile.previous_name}-Setup.exe is the same installer. Installed copies of ${profile.previous_name} need that file name to update.` : '';
+    const installation = `\n\n<!-- app-notes-end -->\n### Installation\nRun ${profile.installer_asset} to install for your Windows account. FFmpeg and FFprobe are included. Microsoft Edge WebView2 Runtime is required.\n\n### Already have it?\nRun the installer over your existing installation. Your folder, shortcuts, queue, and settings are kept.${previousNote}\n\n### Uninstalling\nUninstall through Windows Settings. Files you compressed and your saved queue and settings remain on disk.\n`;
     writeFileSync(resolve(root, 'release-notes.md'), body + installation);
   } else if (args.alpha) {
     const describe = readGit(['describe', '--tags', '--long', '--match', 'v[0-9]*'], false);
@@ -53,7 +54,7 @@ export function stampIdentity(args = {}, root = projectRoot, environment = proce
   writeFileSync(resolve(root, 'build_info.json'), JSON.stringify(identity, null, 2) + '\n');
   mkdirSync(resolve(root, 'src-tauri'), { recursive: true });
   writeFileSync(resolve(root, 'src-tauri/build-config.json'), JSON.stringify({ productName: profile.display_name, version: identity.version }, null, 2) + '\n');
-  if (environment.GITHUB_OUTPUT) appendFileSync(environment.GITHUB_OUTPUT, `version=${identity.version}\nprerelease=${semver.prerelease(identity.version) !== null}\ninstaller=${profile.installer_asset}\n`);
+  if (environment.GITHUB_OUTPUT) appendFileSync(environment.GITHUB_OUTPUT, `version=${identity.version}\nprerelease=${semver.prerelease(identity.version) !== null}\ninstaller=${profile.installer_asset}\nprevious_installer=${profile.previous_name}-Setup.exe\n`);
   return identity;
 }
 
